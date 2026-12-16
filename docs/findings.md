@@ -207,7 +207,81 @@ Held-out mean layer KL trajectory across the WSD schedule (`160` warmup / `5840`
 
 ---
 
-## 4. Synthesis and parked next steps
+## 4. Hyperparameter tuning, `rsqrt` extended-stable decay, convergence floor, and threshold frontier (Olmicro-810M-base)
+
+*Systematic hyperparameter sweep, `pretrain-experiment`-aligned `rsqrt` extended-stable decay (`2%` warmup and `1/sqrt(t)` decay past `75%` of a fixed `--ref-steps` horizon, composed with the final `25%` $1-\sqrt{u}$ cooldown), long-horizon floor mapping (`2k → 32k` steps / `16.4M → 262M` tokens), and threshold frontier (`b = -3..+2` + unpinned) on an 8,192-doc BF16 cache (`128` calibration/eval docs identical to §3).*
+
+### 4.1 Round 1 hyperparameter screen (`2k` steps × `B = 16` = 16.4M tokens, `ref = 2k`, `b = +1.0` pinned)
+
+| run | change vs. base (`normuonh`, `lr=0.03`, `rsqrt`, `clip=1`) | frozen layer KL | e2e KL (32 docs) | e2e Δloss | ‖ΔWq‖ / ‖ΔWk‖ |
+|---|---|---:|---:|---:|---|
+| **`r1_lr5e2`** | **`lr = 0.05`** | **0.1117** | **0.0072** | +0.0075 | 0.985 / 1.145 |
+| `r1_wu10` | `warmup = 10` (0.5%) | 0.1126 | 0.0075 | +0.0069 | 0.930 / 1.104 |
+| `r1_noclip` | `grad_clip = 0.0` (unclipped) | 0.1128 | 0.0073 | +0.0069 | 0.927 / 1.103 |
+| `r1_lr3e2_rsqrt` | base (`lr = 0.03`, `warmup = 40`, `rsqrt`) | 0.1128 | 0.0073 | +0.0070 | 0.926 / 1.102 |
+| `r1_lr3e2_flat` | `lr_shape = flat` | 0.1129 | 0.0073 | +0.0068 | 0.927 / 1.103 |
+| `r1_gmult03` / `30` | `gain_lr_mult = 0.33` / `3.0` | 0.1129 / 0.1131 | 0.0073 / 0.0073 | +0.0069 / +0.0071 | 0.927 / 1.103 |
+| `r1_wu100` / `200` | `warmup = 100` / `200` | 0.1129 / 0.1135 | 0.0074 / 0.0075 | +0.0076 / +0.0072 | 0.925 / 1.100 |
+| `r1_gwd1e2` | `gain_weight_decay = 1e-2` | 0.1131 | 0.0073 | +0.0068 | 0.926 / 1.102 |
+| `r1_zloss1e4` / `1e3` | `z_loss = 1e-4` / `1e-3` | 0.1138 / 0.1327 | 0.0075 / 0.0086 | +0.0069 / +0.0080 | 0.929 / 1.101 |
+| `r1_b32_lr5e2` / `3e2` | `B = 32`, `1k` steps (matched tokens) | 0.1141 / 0.1197 | 0.0074 / 0.0076 | +0.0073 / +0.0076 | 0.935 / 1.108 |
+| `r1_lr8e2` / `2e2` / `1e2` | `lr = 0.08` / `0.02` / `0.01` | 0.1145 / 0.1176 / 0.1351 | 0.0077 / 0.0077 / 0.0090 | +0.0080 / +0.0072 / +0.0092 | — |
+| `r1_muonfree` | `optimizer = normuonh-free`, `lr = 0.03` | 0.1173 | 0.0076 | +0.0069 | 1.589 / 1.986 |
+| `r1_adamw3e3_wd` / `3e3` / `1e3` | `optimizer = adamw` (`wd = 1e-2` / `0` / `0`) | 0.1255 / 0.1259 / 0.1432 | 0.0087 / 0.0087 / 0.0098 | +0.0090 / +0.0090 / +0.0106 | — |
+
+- **`NorMuonH` Hyperball clearly dominates** `normuonh-free` (`+0.005` worse, `‖ΔWk‖` drifting to `1.99`) and `AdamW` (`+0.014` worse).
+- **Peak LR** at `B = 16` forms a clean U-curve peaking around **`lr = 0.04–0.05`**.
+- **Short warmup (`2%` of `ref_steps`) and unclipped `grad_clip = 0` sit at the optimum**; `gain_lr_mult ∈ [0.33, 3.0]` is flat; `z_loss` strictly hurts because attention logits need teacher-matched sharpness; `B = 16` beats `B = 32` at matched tokens.
+
+### 4.2 `1/sqrt(t)` extended-stable decay vs. flat WSD (`8k` steps × `B = 16` = 65.5M tokens)
+
+| run | `lr` | `ref_steps` | `lr_shape` | eval KL @ 6k (pre-cooldown) | final train KL | final eval KL | e2e KL (32 docs) | e2e Δloss |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| **`r2_s8k_ref2k_lr5e2_rsqrt`** | 0.05 | 2,000 | `rsqrt` | **0.1239** | 0.1039 | **0.1008** | 0.0068 | +0.0064 |
+| `r2_s8k_ref2k_lr4e2_rsqrt` | 0.04 | 2,000 | `rsqrt` | **0.1191** | 0.1039 | 0.1011 | **0.0066** | **+0.0058** |
+| `r2_s8k_ref4k_lr5e2_rsqrt` | 0.05 | 4,000 | `rsqrt` | 0.1348 | 0.1045 | 0.1014 | 0.0068 | +0.0066 |
+| `r2_s8k_ref2k_lr5e2_flat` | 0.05 | 2,000 | `flat` | 0.1513 | 0.1055 | 0.1016 | 0.0069 | +0.0068 |
+
+Under `flat` WSD, the extended stable phase stalls in the LR noise floor (`0.155 → 0.151` from 2k to 6k). Under `rsqrt` (`ref = 2k`, flat through 1,500 steps), held-out KL descends continuously (`0.148 → 0.124` at 6k) and finishes lower after cooldown (`0.1008` vs. `0.1016`), while keeping the exact same learned units (`rsqrt` vs. `flat` median unit `|corr| = 0.974–0.975`, 98% > 0.8).
+
+### 4.3 Long-horizon convergence floor (`ref = 2k`, `lr = 0.05`, `rsqrt`, `B = 16`, `clip = 0`, `b = +1.0` pinned)
+
+| steps | tokens | train KL | held-out layer KL | L4 / L9 / L14 | e2e KL (64 docs) | e2e Δloss (64 docs) | `q_gain` max (L4 / L9 / L14) | ‖ΔWq‖ / ‖ΔWk‖ |
+|---:|---:|---:|---:|---|---:|---:|---|---|
+| 0 | 0 | — | 1.1142 | 1.006 / 1.465 / 0.872 | — | — | 1.76 / 1.84 / 1.38 | 0.002 / 0.002 |
+| 2,000 | 16.4M | 0.1173 | 0.1117 | 0.121 / 0.118 / 0.096 | 0.0072 | +0.0062 | 4.28 / 4.50 / 3.97 | 0.985 / 1.145 |
+| 4,000 | 32.8M | — | 0.1041 | 0.113 / 0.110 / 0.089 | 0.0068 | +0.0051 | 4.17 / 5.01 / 4.53 | 1.055 / 1.196 |
+| 8,000 | 65.5M | 0.1039 | 0.1008 | 0.110 / 0.107 / 0.086 | 0.0067 | +0.0052 | 6.23 / 6.04 / 4.22 | 1.107 / 1.232 |
+| 16,000 | 131.1M | 0.1007 | 0.0988 | 0.107 / 0.104 / 0.085 | 0.0066 | +0.0055 | 10.61 / 11.79 / 5.64 | 1.149 / 1.260 |
+| **32,000** | **262.1M** | **0.0993** | **0.0971** | **0.106 / 0.103 / 0.083** | **0.0066** | **+0.0052** | **14.55 / 16.60 / 8.29** | **1.184 / 1.283** |
+
+- **Exact prefix invariance & tight power-law asymptote:** before cooldown, `8k`, `16k`, and `32k` trace bit-for-bit identical eval trajectories (`0.1482` @ 2k, `0.1313` @ 4k, `0.1239` @ 6k, `0.1192` @ 8k, `0.1139` @ 12k). Final held-out layer KL fits $\text{KL}(S) = 0.0952 + 5.40\,S^{-0.762}$ (`RMSE = 0.00011`), placing `32k` (`0.0971`, zero overfitting after 62.5 epochs) within **~0.002 nats** of the extrapolated `~0.095` floor. End-to-end KL saturates even earlier (`0.0066–0.0067`, `+0.0052` Δloss on 64 docs by 4k–8k steps).
+- **Basis lock-in:** units still reorganize between `2k` and `8k` (median `|corr| = 0.855–0.865`), then lock into a single converged basis (`16k → 32k` median `|corr| = 0.967–0.970`, 98–99% of units > 0.8).
+
+### 4.4 Threshold frontier (`4k` steps × `B = 16` = 32.8M tokens, `ref = 2k`, `lr = 0.05`, `rsqrt`, 64-doc e2e)
+
+| run | `b` | pin | pass rate | frozen layer KL | e2e KL (64 docs) | e2e Δloss | key PR | work PR | `fire_rate < 0.01` units (work share) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|
+| `r3_b-3_s4k` | −3.0 | True | 0.999 | **0.0067** | **0.0005** | **+0.0004** | — | 44.9 | — |
+| `r3_b-1_s4k` | −1.0 | True | 0.856 | **0.0139** | **0.0011** | **+0.0009** | — | 26.8 | — |
+| **`r3_b0_s4k`** | **0.0** | **True** | **0.490** | **0.0424** | **0.0027** | **+0.0027** | **15.9–17.2** | **23.6** | **0 / 3,072 (0.0%)** |
+| `r3_b+1_s4k` | +1.0 | True | 0.144 | 0.1041 | 0.0068 | +0.0051 | — | 22.2 | 4 / 3,072 @ 8k (1.2%) → 124 / 3,072 @ 32k (5.9%) |
+| `r3_b+2_s4k` | +2.0 | True | 0.010 | 0.1466 | 0.0094 | +0.0083 | **91.8–96.1** | 24.5 | **2,168 / 3,072 (88.4%)** |
+| `r3_b+1_unpin_s4k` | +1.0 | False | 0.952 | **0.0062** | **0.0006** | **+0.0005** | — | 27.0 | — |
+
+### 4.5 Key mechanistic finding: the SiLU negative-lobe (negative-skew) escape
+
+1. **The `~0.095` layer KL floor at `b = +1.0` is purely the key-gating sparsity constraint, not an optimization or `DGALayer` bottleneck:** relaxing the gate to `b = -3.0` (or unpinning `b = +1.0`) recovers the original attention layer to **`0.0062–0.0067` layer KL (`0.0005` e2e KL, `+0.0004` Δloss — 99.6% of the untrained gap)** in just 4k steps.
+2. **Pinning closes the mean-shift escape, but `SiLU`'s negative trough (`silu(x) < 0` for `x < 0`, min `−0.278` at `x ≈ −1.28`) creates a second, pin-proof escape under high `b` or extreme optimization:**
+   - A channel satisfies `pin` (`E[z] = 0, std(z) = 1`) while putting a heavy negative tail (`p0.1 = -6.2, p5 = -2.0`) so the entire bulk of tokens sits strictly below `b` (`p50 = +0.30, p95 = +0.55, max = +0.85 < 1.0`).
+   - Every token then produces a negative key (`frac(k < 0) = 1.000`), turning the rare negative tail (`silu(-5) ≈ 0`) vs. the negative-trough bulk (`silu(-0.7) ≈ -0.25`) into an inverted gate under softmax's additive shift invariance — amplified back to full strength by `rms_normalize` and/or growing `q_gain` (`14.5–16.6`).
+   - At **`b = +2.0`**, this escape takes over completely: **70.6% of units (`2,168 / 3,072`) have `fire_rate < 0.01`** yet carry **88.4% of attention work**, with `key PR` exploding to `92–96 / 128`, median `cos(k, q) = -0.485`, and `cos(k, init) = 0.024`.
+   - At **`b = +1.0` pushed to `32k` steps**, the same escape creeps in slowly: `fire_rate < 0.01` units jump 31× from **4 (0.1%) at 8k** to **124 (4.0%, 5.9% of work) at 32k**, driving `q_gain max` from `4.5 → 16.6` and `key PR` from `34 → 40` while shaving only `0.0037` off layer KL (`0.1008 → 0.0971`) with zero e2e KL gain (`0.0067 → 0.0066`).
+   - At **`b = 0.0`** (`r3_b0_s4k`), **0 / 3,072 units escape**, `key PR` stays remarkably compact (`15.9–17.2`), ICA retention is much higher (`med cos(k, init) = 0.460` vs. `0.158` at 32k `b = +1.0`), and fidelity improves 2.5× (`0.0424` layer KL, `0.0027` e2e KL, `+0.0027` Δloss).
+
+---
+
+## 5. Synthesis and parked next steps
 
 ### Cross-run comparison (`b = +1.0`, full head gated under NoPE)
 
