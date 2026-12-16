@@ -296,8 +296,12 @@ class NAdam(torch.optim.Optimizer):
         momentum: float = 0.95,
         beta2: float = 0.95,
         eps: float = 1e-8,
+        weight_decay: float = 0.0,
     ):
-        super().__init__(params, {"lr": lr, "momentum": momentum, "beta2": beta2, "eps": eps})
+        super().__init__(
+            params,
+            {"lr": lr, "momentum": momentum, "beta2": beta2, "eps": eps, "weight_decay": weight_decay},
+        )
 
     @torch.no_grad()
     def materialize(self) -> None:
@@ -314,7 +318,13 @@ class NAdam(torch.optim.Optimizer):
         loss = None if closure is None else closure()
         self.materialize()
         for group in self.param_groups:
-            mom, beta2, lr, eps = group["momentum"], group["beta2"], group["lr"], group["eps"]
+            mom, beta2, lr, eps, wd = (
+                group["momentum"],
+                group["beta2"],
+                group["lr"],
+                group["eps"],
+                group["weight_decay"],
+            )
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -330,7 +340,11 @@ class NAdam(torch.optim.Optimizer):
                     (1.0 - mom) / (1.0 - mom ** t) * g
                     + mom / (1.0 - mom ** (t + 1)) * m
                 ) / denom
-                p.data.copy_(p.data.float() - lr * step_vec)
+                updated = p.data.float()
+                if wd != 0.0:
+                    updated.mul_(1.0 - lr * wd)
+                updated.add_(step_vec, alpha=-lr)
+                p.data.copy_(updated)
         return loss
 
 
@@ -385,6 +399,8 @@ def build_optimizers(
     name: str = "normuonh",
     lr: float = 5e-3,
     gain_lr_mult: float = 1.0,
+    weight_decay: float = 0.0,
+    gain_weight_decay: float = 0.0,
 ) -> list[torch.optim.Optimizer]:
     """Build optimizer stack for ``DGALayer`` modules (call before casting working weights to BF16)."""
     matrices = []
@@ -404,8 +420,16 @@ def build_optimizers(
             hyperball=(key == "normuonh"),
         )
         opt_g = NAdam(
-            [{"params": gains, "lr": lr * gain_lr_mult, "base_lr": lr * gain_lr_mult}],
+            [
+                {
+                    "params": gains,
+                    "lr": lr * gain_lr_mult,
+                    "base_lr": lr * gain_lr_mult,
+                    "weight_decay": gain_weight_decay,
+                }
+            ],
             lr=lr * gain_lr_mult,
+            weight_decay=gain_weight_decay,
         )
         opt_m.materialize()
         opt_g.materialize()
@@ -413,36 +437,74 @@ def build_optimizers(
     if key == "adamw":
         opt = MasterAdamW(
             [
-                {"params": matrices, "lr": lr, "base_lr": lr},
-                {"params": gains, "lr": lr * gain_lr_mult, "base_lr": lr * gain_lr_mult},
+                {"params": matrices, "lr": lr, "base_lr": lr, "weight_decay": weight_decay},
+                {
+                    "params": gains,
+                    "lr": lr * gain_lr_mult,
+                    "base_lr": lr * gain_lr_mult,
+                    "weight_decay": gain_weight_decay,
+                },
             ],
             lr=lr,
+            weight_decay=weight_decay,
         )
         opt.materialize()
         return [opt]
     raise ValueError(f"Unknown optimizer {name!r}; expected 'normuonh', 'normuonh-free', or 'adamw'")
 
 
+RSQRT_FLAT_FRAC = 0.75
+
+
+def resolve_rsqrt_flat_step(
+    total_steps: int,
+    *,
+    ref_steps: int | None = None,
+    rsqrt_flat_frac: float = RSQRT_FLAT_FRAC,
+) -> int:
+    """Last 1-indexed step held flat before ``1 / sqrt(t)`` extended-stable decay.
+
+    Matches ``pretrain-experiment``'s ``RSQRT_FLAT = 0.75`` of the fixed reference length.
+    """
+    ref = total_steps if ref_steps is None else ref_steps
+    if ref < 1:
+        raise ValueError(f"ref_steps must be positive, got {ref}")
+    if rsqrt_flat_frac <= 0:
+        raise ValueError(f"rsqrt_flat_frac must be positive, got {rsqrt_flat_frac}")
+    return max(1, round(rsqrt_flat_frac * ref))
+
+
 def resolve_wsd_spans(
     total_steps: int,
     *,
+    ref_steps: int | None = None,
     warmup: int | None = None,
     warmup_frac: float = 0.02,
-    warmup_cap: int = 200,
+    warmup_cap: int | None = None,
     decay_frac: float = 0.25,
 ) -> tuple[int, int, int]:
     """Return ``(warmup_steps, stable_steps, decay_steps)`` summing to ``total_steps``.
 
-    Defaults match pretrain-experiment's WSD proportions: 2% warmup (capped at ``warmup_cap``),
-    73% stable (or more when warmup is capped), and 25% cooldown.
+    Matches ``pretrain-experiment``'s WSD conventions: warmup is ``round(warmup_frac * ref_steps)``
+    (default 2% of the fixed reference length ``ref_steps``, defaulting to ``total_steps``; optionally
+    capped by ``warmup_cap``), cooldown is ``round(decay_frac * total_steps)`` (default 25%), and
+    stable fills the span between them so every run at or past ``ref_steps`` shares the exact same
+    prefix up to its own cooldown.
     """
     if total_steps < 1:
         raise ValueError(f"total_steps must be positive, got {total_steps}")
+    ref = total_steps if ref_steps is None else ref_steps
+    if ref < 1:
+        raise ValueError(f"ref_steps must be positive, got {ref}")
     decay_steps = max(1, round(total_steps * decay_frac)) if decay_frac > 0 else 0
     if warmup is not None:
         warmup_steps = max(0, warmup)
+    elif warmup_frac > 0:
+        warmup_steps = max(1, round(ref * warmup_frac))
+        if warmup_cap is not None and warmup_cap > 0:
+            warmup_steps = min(warmup_cap, warmup_steps)
     else:
-        warmup_steps = min(warmup_cap, max(1, round(total_steps * warmup_frac))) if warmup_frac > 0 else 0
+        warmup_steps = 0
     if warmup_steps + decay_steps > total_steps:
         warmup_steps = max(0, total_steps - decay_steps)
     stable_steps = total_steps - warmup_steps - decay_steps
@@ -453,41 +515,66 @@ def lr_multiplier(
     step: int,
     total_steps: int,
     *,
+    ref_steps: int | None = None,
     warmup: int | None = None,
     warmup_frac: float = 0.02,
-    warmup_cap: int = 200,
+    warmup_cap: int | None = None,
     schedule: str = "wsd",
+    lr_shape: str = "rsqrt",
+    rsqrt_flat_frac: float = RSQRT_FLAT_FRAC,
     decay_frac: float = 0.25,
     min_ratio: float = 0.0,
 ) -> float:
     """Learning-rate schedule multiplier at 0-indexed ``step`` (1-indexed ``s = step + 1``).
 
-    - ``wsd`` (default, matching pretrain-experiment): linear warmup (2% capped at ``warmup_cap``),
-      constant stable phase (73%+), and ``1 - sqrt(t)`` cooldown over the final 25% down to
-      ``min_ratio`` (default ``0.0``).
+    - ``wsd`` (default, matching ``pretrain-experiment``): linear warmup over ``warmup_frac`` (2%)
+      of the fixed reference length ``ref_steps``, stable phase, and ``1 - sqrt(t)`` cooldown over
+      the final ``decay_frac`` (25%) of ``total_steps`` down to ``min_ratio`` (default ``0.0``).
+      Under ``lr_shape="rsqrt"`` (default), this envelope is multiplied by the continuous
+      ``1 / sqrt(t)`` rate ramp that holds ``1.0`` through the first ``rsqrt_flat_frac`` (75%) of
+      ``ref_steps`` and runs ``sqrt(flat / s)`` thereafter. Under ``lr_shape="flat"``, the rate
+      ramp is ``1.0`` everywhere.
     - ``cosine``: linear warmup followed by cosine decay down to ``min_ratio``.
     """
     s = step + 1
     warmup_steps, stable_steps, decay_steps = resolve_wsd_spans(
         total_steps,
+        ref_steps=ref_steps,
         warmup=warmup,
         warmup_frac=warmup_frac,
         warmup_cap=warmup_cap,
         decay_frac=decay_frac,
     )
     if warmup_steps > 0 and s <= warmup_steps:
-        return s / warmup_steps
-    if schedule == "cosine":
+        env = s / warmup_steps
+    elif schedule == "cosine":
         rem = max(1, total_steps - warmup_steps)
         progress = min(1.0, (s - warmup_steps) / rem)
-        return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
-    if schedule == "wsd":
+        env = min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+    elif schedule == "wsd":
         decay_start = warmup_steps + stable_steps
         if s <= decay_start or decay_steps == 0:
-            return 1.0
-        t = min(1.0, (s - decay_start) / decay_steps)
-        return min_ratio + (1.0 - min_ratio) * (1.0 - math.sqrt(t))
-    raise ValueError(f"Unknown schedule {schedule!r}; expected 'wsd' or 'cosine'")
+            env = 1.0
+        else:
+            t = min(1.0, (s - decay_start) / decay_steps)
+            env = min_ratio + (1.0 - min_ratio) * (1.0 - math.sqrt(t))
+    else:
+        raise ValueError(f"Unknown schedule {schedule!r}; expected 'wsd' or 'cosine'")
+
+    if lr_shape == "flat":
+        ramp = 1.0
+    elif lr_shape == "rsqrt":
+        if schedule == "wsd":
+            flat = resolve_rsqrt_flat_step(
+                total_steps, ref_steps=ref_steps, rsqrt_flat_frac=rsqrt_flat_frac
+            )
+            ramp = 1.0 if s <= flat else math.sqrt(flat / s)
+        else:
+            ramp = 1.0
+    else:
+        raise ValueError(f"Unknown lr_shape {lr_shape!r}; expected 'rsqrt' or 'flat'")
+
+    return env * ramp
 
 
 def set_lr_multiplier(optimizers: list[torch.optim.Optimizer], mult: float) -> None:

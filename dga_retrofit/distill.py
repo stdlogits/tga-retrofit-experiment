@@ -31,7 +31,14 @@ from .adapter import (
 from .cache import DEFAULT_N_EVAL_E2E, DEFAULT_N_EVAL_LAYER, TeacherCache
 from .dga import DGALayer
 from .ica import make_control_basis
-from .optim import build_optimizers, lr_multiplier, resolve_wsd_spans, set_lr_multiplier
+from .optim import (
+    RSQRT_FLAT_FRAC,
+    build_optimizers,
+    lr_multiplier,
+    resolve_rsqrt_flat_step,
+    resolve_wsd_spans,
+    set_lr_multiplier,
+)
 from .paths import SUMMARY, ica_path, model_stem, run_dir
 
 
@@ -236,15 +243,22 @@ def distill(
     key_space: str = "post_norm",
     threshold: float = 1.0,
     pin: bool = True,
+    pin_momentum: float = 0.05,
     steps: int = 1000,
+    ref_steps: int | None = None,
     batch_size: int = 4,
     optimizer: str = "normuonh",
     lr: float = 3e-2,
     gain_lr_mult: float = 1.0,
+    weight_decay: float = 0.0,
+    gain_weight_decay: float = 0.0,
+    z_loss: float = 0.0,
     schedule: str = "wsd",
+    lr_shape: str = "rsqrt",
+    rsqrt_flat_frac: float = RSQRT_FLAT_FRAC,
     warmup: int | None = None,
     warmup_frac: float = 0.02,
-    warmup_cap: int = 200,
+    warmup_cap: int | None = None,
     decay_frac: float = 0.25,
     min_lr_ratio: float = 0.0,
     grad_clip: float = 1.0,
@@ -266,13 +280,27 @@ def distill(
     out_dir.mkdir(parents=True, exist_ok=True)
     SUMMARY.mkdir(parents=True, exist_ok=True)
 
+    effective_ref = steps if ref_steps is None else ref_steps
     warmup_steps, stable_steps, decay_steps = resolve_wsd_spans(
-        steps, warmup=warmup, warmup_frac=warmup_frac, warmup_cap=warmup_cap, decay_frac=decay_frac
+        steps,
+        ref_steps=effective_ref,
+        warmup=warmup,
+        warmup_frac=warmup_frac,
+        warmup_cap=warmup_cap,
+        decay_frac=decay_frac,
+    )
+    flat_step = (
+        resolve_rsqrt_flat_step(steps, ref_steps=effective_ref, rsqrt_flat_frac=rsqrt_flat_frac)
+        if schedule == "wsd" and lr_shape == "rsqrt"
+        else None
     )
     t0 = time.time()
+    ramp_desc = f" {lr_shape}(flat={flat_step}/ref={effective_ref})" if flat_step is not None else f" {lr_shape}"
     log(
         f"=== Stage 2+3 Distill: {cache.model_id} | run={name} | basis={basis} b={threshold:+.1f} "
-        f"pin={pin} opt={optimizer} lr={lr:g} steps={steps} ({schedule} {warmup_steps}/{stable_steps}/{decay_steps}) "
+        f"pin={pin} opt={optimizer} lr={lr:g} gain_lr_mult={gain_lr_mult:g} wd={weight_decay:g} "
+        f"gain_wd={gain_weight_decay:g} zloss={z_loss:g} clip={grad_clip:g} steps={steps} "
+        f"({schedule}{ramp_desc} {warmup_steps}/{stable_steps}/{decay_steps}) "
         f"B={batch_size} dtype={compute_dtype} dev={device} ==="
     )
 
@@ -291,7 +319,12 @@ def distill(
         ropes[l] = cache.rope_on(l, device)
         ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=compute_dtype).to(device)
         st = DGALayer.from_teacher_and_basis(
-            sp, cache.teacher_weights[l], bases[l], threshold=threshold, pin=pin
+            sp,
+            cache.teacher_weights[l],
+            bases[l],
+            threshold=threshold,
+            pin=pin,
+            pin_momentum=pin_momentum,
         ).to(device)
         x_cal = cache.load_x(l, calib_batch, device=device)
         cal_info = st.calibrate_init(ta, x_cal, ropes[l][0], ropes[l][1], masks[l], cache.skip)
@@ -302,7 +335,14 @@ def distill(
             f"[{cal_info['min_q_gain']:.2f}, {cal_info['max_q_gain']:.2f}]")
 
     # 2. Build optimizers while weights are still FP32 (materializes FP32 masters + Hyperball radii)
-    optimizers = build_optimizers(students, name=optimizer, lr=lr, gain_lr_mult=gain_lr_mult)
+    optimizers = build_optimizers(
+        students,
+        name=optimizer,
+        lr=lr,
+        gain_lr_mult=gain_lr_mult,
+        weight_decay=weight_decay,
+        gain_weight_decay=gain_weight_decay,
+    )
     for st in students.values():
         st.cast_working_weights(compute_dtype)
 
@@ -348,9 +388,15 @@ def distill(
         rem.extend(train_idx[i] for i in perm[: batch_size - len(rem)])
         return rem
 
-    def _layer_step(student: DGALayer, x: Tensor, lp_t: Tensor, mask: Tensor) -> Tensor:
+    def _layer_step(student: DGALayer, x: Tensor, lp_t: Tensor, mask: Tensor) -> tuple[Tensor, Tensor]:
+        if z_loss > 0.0:
+            lp_s, lse = student.attn_logp(x, mask, return_all=False, return_lse=True)
+            kl = kl_rows(lp_t, lp_s)[..., skip:].mean()
+            z_pen = lse[..., skip:].square().mean()
+            return kl + z_loss * z_pen, kl
         lp_s = student.attn_logp(x, mask, return_all=False)
-        return kl_rows(lp_t, lp_s)[..., skip:].mean()
+        kl = kl_rows(lp_t, lp_s)[..., skip:].mean()
+        return kl, kl
 
     layer_step_fn = (
         torch.compile(_layer_step, fullgraph=True, mode="max-autotune-no-cudagraphs")
@@ -382,10 +428,13 @@ def distill(
             mult = lr_multiplier(
                 step,
                 steps,
+                ref_steps=effective_ref,
                 warmup=warmup,
                 warmup_frac=warmup_frac,
                 warmup_cap=warmup_cap,
                 schedule=schedule,
+                lr_shape=lr_shape,
+                rsqrt_flat_frac=rsqrt_flat_frac,
                 decay_frac=decay_frac,
                 min_ratio=min_lr_ratio,
             )
@@ -400,9 +449,9 @@ def distill(
                 cos, sin = ropes[l]
                 with torch.no_grad():
                     lp_t, _, _ = teachers[l].attn_logp(x, cos, sin, masks[l])
-                loss_l = layer_step_fn(students[l], x, lp_t, masks[l])
+                loss_l, kl_l = layer_step_fn(students[l], x, lp_t, masks[l])
                 loss_l.backward()
-                total_loss_val += loss_l.item()
+                total_loss_val += kl_l.item()
 
             if grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(all_params, grad_clip)
@@ -468,12 +517,20 @@ def distill(
         "key_space": key_space,
         "threshold": threshold,
         "pin": pin,
+        "pin_momentum": pin_momentum,
         "steps": steps,
+        "ref_steps": effective_ref,
         "batch_size": batch_size,
         "optimizer": optimizer,
         "lr": lr,
         "gain_lr_mult": gain_lr_mult,
+        "weight_decay": weight_decay,
+        "gain_weight_decay": gain_weight_decay,
+        "z_loss": z_loss,
         "schedule": schedule,
+        "lr_shape": lr_shape,
+        "rsqrt_flat_frac": rsqrt_flat_frac,
+        "flat_step": flat_step,
         "warmup_steps": warmup_steps,
         "stable_steps": stable_steps,
         "decay_steps": decay_steps,
@@ -523,12 +580,28 @@ def distill(
 
 def _format_distill_report(m: dict, att_layers: list[int]) -> str:
     cfg = m["config"]
+    extras = []
+    if cfg.get("lr_shape") == "rsqrt":
+        extras.append(f"rsqrt(ref={cfg.get('ref_steps', cfg['steps'])}, flat={cfg.get('flat_step')})")
+    elif cfg.get("lr_shape"):
+        extras.append(cfg["lr_shape"])
+    if cfg.get("gain_lr_mult", 1.0) != 1.0:
+        extras.append(f"gain_lr_mult={cfg['gain_lr_mult']:g}")
+    if cfg.get("weight_decay", 0.0) != 0.0:
+        extras.append(f"wd={cfg['weight_decay']:g}")
+    if cfg.get("gain_weight_decay", 0.0) != 0.0:
+        extras.append(f"gain_wd={cfg['gain_weight_decay']:g}")
+    if cfg.get("z_loss", 0.0) != 0.0:
+        extras.append(f"zloss={cfg['z_loss']:g}")
+    if cfg.get("grad_clip", 1.0) != 1.0:
+        extras.append(f"clip={cfg['grad_clip']:g}")
+    extra_str = (", " + ", ".join(extras)) if extras else ""
     lines = [
         f"# DGA Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
         "",
         (f"Architecture: NoPE + pre-norm key SiLU (condition `s`), ICA absorbed into `W_q`/`W_k`. "
         f"Basis `{cfg['basis']}` (`{cfg['key_space']}`), `b = {cfg['threshold']:+.1f}`, "
-        f"pin `{cfg['pin']}`, `{cfg['optimizer']}` (`lr={cfg['lr']:g}`, `{cfg['schedule']}`), "
+        f"pin `{cfg['pin']}`, `{cfg['optimizer']}` (`lr={cfg['lr']:g}`, `{cfg['schedule']}`{extra_str}), "
         f"`{cfg['steps']}` local steps × batch `{cfg['batch_size']}` ({m['train_secs']:.1f}s, {m['ms_per_step']:.1f} ms/step)."),
         "",
         "## Summary",

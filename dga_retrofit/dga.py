@@ -132,8 +132,9 @@ class DGALayer(nn.Module):
         *,
         threshold: float = 1.0,
         pin: bool = True,
+        pin_momentum: float = 0.05,
     ) -> DGALayer:
-        layer = cls(spec, threshold=threshold, pin=pin)
+        layer = cls(spec, threshold=threshold, pin=pin, pin_momentum=pin_momentum)
         Wq_init, Wk_init, bq_init = absorb_ica_weights(spec, teacher_w, bases_per_kv)
         with torch.no_grad():
             layer.q_proj.copy_(Wq_init)
@@ -252,7 +253,7 @@ class DGALayer(nn.Module):
             return q, k, z
         return q, k
 
-    def attn_logp(self, x: Tensor, mask: Tensor, *, return_all: bool = False):
+    def attn_logp(self, x: Tensor, mask: Tensor, *, return_all: bool = False, return_lse: bool = False):
         """Compute NoPE DGA log attention probabilities ``[B, H, T, T]`` in FP32 (zero-copy GQA matmul)."""
         sp = self.spec
         q, k, z = self.qk(x, return_z=True)
@@ -266,7 +267,14 @@ class DGALayer(nn.Module):
         else:
             logits = torch.matmul(qg, kg.transpose(-1, -2))
         logits = logits.reshape(B, H, T, T) * sp.scaling
-        lp = logits.masked_fill(~mask, -1e9).log_softmax(dim=-1)
+        masked = logits.masked_fill(~mask, -1e9)
+        if return_lse:
+            lse = masked.logsumexp(dim=-1)
+            lp = masked - lse.unsqueeze(-1)
+            if return_all:
+                return lp, q, k, z, lse
+            return lp, lse
+        lp = masked.log_softmax(dim=-1)
         if return_all:
             return lp, q, k, z
         return lp
