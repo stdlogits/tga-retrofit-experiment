@@ -235,6 +235,25 @@ def evaluate_e2e(
     return {"kl": kl_sum / max(1, count), "dloss": dl_sum / max(1, count), "secs": time.time() - t0}, teacher_logps
 
 
+def _layer_step_kl(student: DGALayer, x: Tensor, lp_t: Tensor, mask: Tensor, skip: int) -> tuple[Tensor, Tensor]:
+    lp_s = student.attn_logp(x, mask, return_all=False)
+    kl = kl_rows(lp_t, lp_s)[..., skip:].mean()
+    return kl, kl
+
+
+def _layer_step_zloss(
+    student: DGALayer, x: Tensor, lp_t: Tensor, mask: Tensor, skip: int, z_loss: float
+) -> tuple[Tensor, Tensor]:
+    lp_s, lse = student.attn_logp(x, mask, return_all=False, return_lse=True)
+    kl = kl_rows(lp_t, lp_s)[..., skip:].mean()
+    z_pen = lse[..., skip:].square().mean()
+    return kl + z_loss * z_pen, kl
+
+
+_compiled_layer_step_kl = torch.compile(_layer_step_kl, fullgraph=True, mode="max-autotune-no-cudagraphs")
+_compiled_layer_step_zloss = torch.compile(_layer_step_zloss, fullgraph=True, mode="max-autotune-no-cudagraphs")
+
+
 def distill(
     cache: TeacherCache,
     *,
@@ -388,21 +407,11 @@ def distill(
         rem.extend(train_idx[i] for i in perm[: batch_size - len(rem)])
         return rem
 
-    def _layer_step(student: DGALayer, x: Tensor, lp_t: Tensor, mask: Tensor) -> tuple[Tensor, Tensor]:
-        if z_loss > 0.0:
-            lp_s, lse = student.attn_logp(x, mask, return_all=False, return_lse=True)
-            kl = kl_rows(lp_t, lp_s)[..., skip:].mean()
-            z_pen = lse[..., skip:].square().mean()
-            return kl + z_loss * z_pen, kl
-        lp_s = student.attn_logp(x, mask, return_all=False)
-        kl = kl_rows(lp_t, lp_s)[..., skip:].mean()
-        return kl, kl
-
-    layer_step_fn = (
-        torch.compile(_layer_step, fullgraph=True, mode="max-autotune-no-cudagraphs")
-        if device.type == "cuda"
-        else _layer_step
-    )
+    use_cuda = device.type == "cuda"
+    if z_loss > 0.0:
+        step_fn = _compiled_layer_step_zloss if use_cuda else _layer_step_zloss
+    else:
+        step_fn = _compiled_layer_step_kl if use_cuda else _layer_step_kl
 
     all_params = [p for st in students.values() for p in st.parameters()]
     for st in students.values():
@@ -449,7 +458,10 @@ def distill(
                 cos, sin = ropes[l]
                 with torch.no_grad():
                     lp_t, _, _ = teachers[l].attn_logp(x, cos, sin, masks[l])
-                loss_l, kl_l = layer_step_fn(students[l], x, lp_t, masks[l])
+                if z_loss > 0.0:
+                    loss_l, kl_l = step_fn(students[l], x, lp_t, masks[l], skip, z_loss)
+                else:
+                    loss_l, kl_l = step_fn(students[l], x, lp_t, masks[l], skip)
                 loss_l.backward()
                 total_loss_val += kl_l.item()
 
