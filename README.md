@@ -4,20 +4,22 @@ Retrofitting **Doubly Gated Attention (DGA)** — NoPE plus a pre-norm key SiLU 
 `s`, alongside gated output channels) — into pretrained transformers so every QK channel becomes a legible unit (a query
 neuron). Built on [neuron-lens](https://github.com/stdlogits/neuron-lens).
 
-*Status: parked after validating the standardized four-stage pipeline on `Qwen/Qwen3.5-2B` (partial RoPE → NoPE) and
-`allenai/olmicro-810m-base` (natively NoPE, 8,000 steps / 32.8M tokens). Full writeup and unit examples are in
-[docs/findings.md](docs/findings.md).*
+*Status: standardized four-stage pipeline ratified at **`b = 0.0`**, `NorMuonH` (Hyperball) + `NAdam` (`lr = 0.03`,
+`B = 16`, unclipped), and `pretrain-experiment` WSD+`rsqrt` extended-stable decay. Validated on `Qwen/Qwen3.5-2B`
+(partial RoPE → NoPE) and `allenai/olmicro-810m-base` (natively NoPE, through 32k steps / 262M tokens and a full
+`b = -3..+2` threshold frontier). Full writeup and unit examples are in [docs/findings.md](docs/findings.md).*
 
 ## Results at a glance
 
-All runs gate 100% of every target attention head's channels under NoPE at fixed threshold `b = +1.0` (~15% pass rate),
-evaluated on held-out DCLM documents (`32` e2e, `16` per-layer teacher-forced):
+All runs gate 100% of every target attention head's channels under NoPE, evaluated on held-out DCLM documents
+(`32–64` e2e, `16` per-layer teacher-forced):
 
 | model & run | recipe | untrained KL (Δloss) | frozen KL (Δloss) | gap closed | pass rate | work PR | unit cards |
 |---|---|---:|---:|---:|---:|---:|---|
-| Qwen3.5-2B (6 full-attn, RoPE→NoPE) | §1 baseline: post-norm explicit `W`, Adam 1k | .254 (+.231) | .038 (+.034) | 85% | .13–.15 | 29–42 / 256 | — |
-| **Qwen3.5-2B** (6 full-attn, RoPE→NoPE) | **§2 pre-norm SiLU, `NorMuonH` 1k (2M tok)** | .261 (+.245) | **.032 (+.026)** | **90%** | .15 | 35–44 / 256 | [cards](data/summary/cards_qwen3.5-2b_ica_b+1.0_pin_normuonh_s1000.md) |
-| **Olmicro-810M-base** (3 full-attn, NoPE) | **§3 pre-norm SiLU, `NorMuonH` 8k (32.8M tok)** | .108 (+.104) | **.0075 (+.0065)** | **94%** | .14–.15 | 20–23 / 128 | [cards](data/summary/cards_olmicro-810m-base_ica_b+1.0_pin_normuonh_s8000.md) |
+| Qwen3.5-2B (6 full-attn, RoPE→NoPE) | §1 baseline: post-norm explicit `W`, `b=+1`, Adam 1k | .254 (+.231) | .038 (+.034) | 85% | .13–.15 | 29–42 / 256 | — |
+| Qwen3.5-2B (6 full-attn, RoPE→NoPE) | §2 pre-norm SiLU, `b=+1`, `NorMuonH` 1k (2M tok) | .261 (+.245) | .032 (+.026) | 90% | .15 | 35–44 / 256 | [cards](data/summary/cards_qwen3.5-2b_ica_b+1.0_pin_normuonh_s1000.md) |
+| Olmicro-810M-base (3 full-attn, NoPE) | §3–4 pre-norm SiLU, `b=+1`, `NorMuonH` 32k `rsqrt` (262M tok) | .112 (+.110) | .0066 (+.0052) | 95% | .14 | 21–25 / 128 | [cards](data/summary/cards_olmicro-810m-base_r2_s32k_ref2k_lr5e2_rsqrt.md) |
+| **Olmicro-810M-base (ratified `b=0`)** | **§4 pre-norm SiLU, `b=0.0`, `NorMuonH` 4k `rsqrt` (32.8M tok)** | .095 (+.089) | **.0027 (+.0027)** | **97%** | **.49** | **20–26 / 128** | [cards](data/summary/cards_olmicro-810m-base_r3_b0_s4k.md) |
 
 - **Freezing moves nothing:** folding `(pin_mean, pin_var, b)` into `(k_proj_frozen, k_bias_frozen)` preserves both
   local attention KL and end-to-end next-token KL to the fourth decimal place, yielding pure condition-`s` inference
@@ -43,12 +45,12 @@ Every run follows one concrete four-stage pipeline (`dga-retrofit`, or `python -
    orients each component by its skew so heavy tails sit on SiLU's pass side.
 3. **NoPE + pre-norm key SiLU + local distillation (`dga-retrofit distill`)** — absorbs `(W, Winv, s, tau)` directly
    into `W_k` and `W_q` at initialization, removes RoPE, calibrates per-head `HeadRMSNorm` `q_gain`, places a pinned
-   pre-norm SiLU + weightless RMSNorm on keys (`k = rms_normalize(silu(pin(W_k x) - b))`), and trains only
-   `(q_proj, k_proj, q_gain)` per attention layer locally on forward attention KL `KL(A_T || A_S)` (positions `t >= 16`)
-   using packed-bucket `NorMuonH` (Hyperball retraction on `W_q`, `W_k`) + `NAdam` (on `q_gain`) under a
-   `pretrain-experiment`-aligned WSD schedule (**2% linear warmup capped at 200 steps, 73%+ stable, 25% `1 - sqrt(t)`
-   cooldown to 0**). After training, `freeze()` folds the pinned running stats and `b` into `(k_proj_frozen,
-   k_bias_frozen)`.
+   pre-norm SiLU + weightless RMSNorm on keys (`k = rms_normalize(silu(pin(W_k x) - b))`, ratified default `b = 0.0`),
+   and trains only `(q_proj, k_proj, q_gain)` per attention layer locally on forward attention KL `KL(A_T || A_S)`
+   (positions `t >= 16`) using packed-bucket `NorMuonH` (Hyperball retraction on `W_q`, `W_k`) + `NAdam` (on `q_gain`)
+   at `lr = 0.03`, `batch_size = 16`, under the `pretrain-experiment` WSD+`rsqrt` schedule (**2% linear warmup and
+   `1/sqrt(t)` decay past 75% of fixed `--ref-steps`, composed with 25% `1 - sqrt(u)` cooldown to 0**). After training,
+   `freeze()` folds the pinned running stats and `b` into `(k_proj_frozen, k_bias_frozen)`.
 4. **Lens read and interpret (`dga-retrofit interpret`)** — runs the frozen retrofitted model on held-out text to record
    firing rates, work shares, top key contexts, and top attention events (`⟦query⟧ → ⟪key⟫`), then reads every unit's
    key and query weight rows through `neuron-lens`'s S-lens and R-lens in the residual's metric, producing
@@ -66,16 +68,16 @@ uv pip install -e ../neuron-lens -e .
 Run all four stages end to end:
 
 ```bash
-dga-retrofit pipeline --model allenai/olmicro-810m-base --steps 8000 --batch-size 8
+dga-retrofit pipeline --model allenai/olmicro-810m-base --steps 4000 --ref-steps 2000
 ```
 
 Or stage by stage (reusing the teacher cache and ICA basis across sweeps):
 
 ```bash
-dga-retrofit cache     --model allenai/olmicro-810m-base --n-calib 128 --n-train 4096 --batch-size 16
+dga-retrofit cache     --model allenai/olmicro-810m-base --n-calib 128 --n-train 4096
 dga-retrofit ica       --model allenai/olmicro-810m-base
-dga-retrofit distill   --model allenai/olmicro-810m-base --basis ica -b 1.0 --optimizer normuonh --lr 3e-2 --steps 8000 --batch-size 8
-dga-retrofit interpret --model allenai/olmicro-810m-base --name ica_b+1.0_pin_normuonh_s8000
+dga-retrofit distill   --model allenai/olmicro-810m-base --steps 4000 --ref-steps 2000
+dga-retrofit interpret --model allenai/olmicro-810m-base --name ica_b+0.0_s4000
 ```
 
 Compare learned units between two checkpoints:
@@ -94,7 +96,7 @@ dga-retrofit align runs/<model>/<run_a>/checkpoint.pt runs/<model>/<run_b>/check
 - `dga_retrofit/dga.py`: pre-norm SiLU DGA module (`DGALayer`), ICA weight absorption, temperature calibration, and
   zero-overhead `freeze()` export.
 - `dga_retrofit/optim.py`: packed-bucket `NorMuonH` (Hyperball) + `NAdam` stack (FP32 masters, BF16 working copies &
-  Newton-Schulz, CUDA-compiled) + `1 - sqrt(t)` WSD schedule + FP32-master `AdamW`.
+  Newton-Schulz, CUDA-compiled) and `pretrain-experiment` WSD+`rsqrt` schedule.
 - `dga_retrofit/distill.py`: cached local attention KL distillation with async batch prefetching and batched BF16
   end-to-end evaluation.
 - `dga_retrofit/interpret.py`: batched unit activation/event collector, S/R-lens weight readout, unified unit cards,

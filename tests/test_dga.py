@@ -64,7 +64,7 @@ def test_absorb_ica_preserves_dot_products():
 def test_pin_blocks_constant_offset_escape():
     torch.manual_seed(1)
     sp = _tiny_spec()
-    layer = DGALayer(sp, threshold=1.0, pin=True)
+    layer = DGALayer(sp)
     layer.train()
     k_raw = torch.randn(4, 24, sp.kv_heads, sp.head_dim)
     # Large constant channel offset mimicking residual-sink escape
@@ -80,7 +80,7 @@ def test_pin_blocks_constant_offset_escape():
 def test_freeze_matches_eval_exactly():
     torch.manual_seed(2)
     sp = _tiny_spec()
-    layer = DGALayer(sp, threshold=1.0, pin=True)
+    layer = DGALayer(sp)
     with torch.no_grad():
         layer.q_proj.normal_(0, 0.1)
         layer.k_proj.normal_(0, 0.1)

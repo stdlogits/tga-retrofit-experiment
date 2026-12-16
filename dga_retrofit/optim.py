@@ -1,14 +1,15 @@
-"""NorMuonH + NAdam optimizer stack for DGA retrofitting (adapted from pretrain-experiment).
+"""NorMuonH (Hyperball) + NAdam optimizer stack and WSD+rsqrt schedule for DGA retrofitting.
 
+Matches ``pretrain-experiment``'s authoritative recipe:
 - ``NorMuonH`` updates the 2D attention projection matrices (``q_proj``, ``k_proj``) in packed shape
   buckets: Nesterov momentum, quintic Newton-Schulz orthogonalization, longer-axis second-moment
-  adaptation, spectral-norm scaling, and optional Hyperball retraction onto each matrix's initial
-  FP32 Frobenius sphere (preventing norm drift on scale-invariant Q/K projections).
+  adaptation, spectral-norm scaling, and Hyperball retraction onto each matrix's initial FP32
+  Frobenius sphere.
 - ``NAdam`` updates 1D/elementwise gains and biases (``q_gain``, optional ``q_bias``) along the
-  constant-momentum Nesterov direction (betas ``(0.95, 0.95)``).
-- Maintains FP32 masters with working copies in BF16/FP16/FP32; on CUDA compiles the batched
-  Newton-Schulz step and uses BF16 working precision for Newton-Schulz and momentum storage.
-- Also provides a clean FP32-master ``AdamW`` builder for direct optimizer comparisons.
+  constant-momentum Nesterov direction (``momentum=0.95, beta2=0.95``).
+- Schedule (``lr_multiplier``): ``2%`` linear warmup of a fixed reference horizon ``ref_steps``,
+  flat through ``75%`` of ``ref_steps``, ``1/sqrt(t)`` extended-stable decay past ``75%`` of
+  ``ref_steps``, and ``1 - sqrt(u)`` cooldown to ``0`` over the final ``25%`` of ``total_steps``.
 """
 
 from __future__ import annotations
@@ -25,13 +26,16 @@ NS_CUDA_DTYPE = torch.bfloat16
 MOMENTUM_CUDA_DTYPE = torch.bfloat16
 SPECTRAL_POWER_STEPS = 3
 
+WARMUP_FRAC = 0.02
+RSQRT_FLAT_FRAC = 0.75
+COOLDOWN_FRAC = 0.25
+
 
 def _momentum_dtype(sample: Tensor) -> torch.dtype:
     return MOMENTUM_CUDA_DTYPE if sample.is_cuda else torch.float32
 
 
 def _ns_dtype(sample: Tensor) -> torch.dtype:
-    # BF16 Newton-Schulz runs on Tensor Cores (CUDA) and Apple AMX/GPU matrix units (MPS) at 2-4x FP32 speed.
     return NS_CUDA_DTYPE if sample.device.type in ("cuda", "mps") else torch.float32
 
 
@@ -92,21 +96,6 @@ def _spectral_tangent_step(
     return torch.where(moving & (lr != 0), projected, parameters), vector
 
 
-def _spectral_free_step(
-    parameters: Tensor,
-    update: Tensor,
-    vector: Tensor,
-    lr: Tensor,
-    eps: float,
-) -> tuple[Tensor, Tensor]:
-    """Take the full spectrally scaled direction without sphere retraction."""
-    update = update / update.norm(dim=(-2, -1), keepdim=True).clamp_min(eps)
-    sigma, vector = _spectral_norm(update, vector, eps)
-    factor = math.sqrt(parameters.shape[-2] / parameters.shape[-1])
-    trial = parameters - lr * factor * update / sigma[:, None, None].clamp_min(eps)
-    return torch.where(lr != 0, trial, parameters), vector
-
-
 def _normuonh_batch(
     momentum: Tensor,
     second_moment: Tensor,
@@ -120,7 +109,6 @@ def _normuonh_batch(
     eps: float,
     ns_steps: int,
     ns_dtype: torch.dtype,
-    hyperball: bool,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     a, b, c = NS_COEFFS
     grad_f32 = gradient.float()
@@ -140,14 +128,9 @@ def _normuonh_batch(
         second_moment, update.square().mean(dim=reduce_dim, keepdim=True), 1.0 - beta2
     )
     update = update / (second_moment.sqrt() + eps)
-    if hyperball:
-        projected, spectral_vectors = _spectral_tangent_step(
-            parameters, update, radii, spectral_vectors, lr, eps
-        )
-    else:
-        projected, spectral_vectors = _spectral_free_step(
-            parameters, update, spectral_vectors, lr, eps
-        )
+    projected, spectral_vectors = _spectral_tangent_step(
+        parameters, update, radii, spectral_vectors, lr, eps
+    )
     return updated.to(momentum.dtype), second_moment, projected, spectral_vectors
 
 
@@ -171,18 +154,17 @@ class _ShapeBucket:
 
 
 class NorMuonH(torch.optim.Optimizer):
-    """Batched NorMuon with spectral scaling and optional Hyperball retraction."""
+    """Batched NorMuon with spectral scaling and Hyperball retraction."""
 
     def __init__(
         self,
         params,
         *,
-        lr: float = 5e-3,
+        lr: float = 3e-2,
         momentum: float = 0.95,
         beta2: float = 0.95,
         eps: float = 1e-8,
         ns_steps: int = 5,
-        hyperball: bool = True,
     ):
         defaults = {
             "lr": lr,
@@ -190,7 +172,6 @@ class NorMuonH(torch.optim.Optimizer):
             "beta2": beta2,
             "eps": eps,
             "ns_steps": ns_steps,
-            "hyperball": hyperball,
         }
         super().__init__(params, defaults)
         self._initial_radii: dict[torch.nn.Parameter, Tensor] = {}
@@ -199,7 +180,7 @@ class NorMuonH(torch.optim.Optimizer):
                 if p.ndim != 2:
                     raise ValueError(f"NorMuonH requires 2D matrices, got {tuple(p.shape)}")
                 radius = p.detach().float().norm()
-                if group["hyperball"] and (not math.isfinite(radius.item()) or radius.item() <= 0):
+                if not math.isfinite(radius.item()) or radius.item() <= 0:
                     raise ValueError(f"Hyperball requires finite nonzero norm, got {radius.item()}")
                 self._initial_radii[p] = radius
         self._buckets = self._build_buckets()
@@ -248,16 +229,14 @@ class NorMuonH(torch.optim.Optimizer):
             grad = torch.stack([p.grad.detach() for p in params])
             dev = bucket.master.device
             lr_t = torch.scalar_tensor(group["lr"], device=dev, dtype=torch.float32)
-            cuda = bucket.master.is_cuda
-            fn = _compiled_normuonh_batch if cuda else _normuonh_batch
+            fn = _compiled_normuonh_batch if bucket.master.is_cuda else _normuonh_batch
             ns_dtype = _ns_dtype(bucket.master)
 
             if len(present) == len(bucket.params):
                 nm, ns, proj, nv = fn(
                     bucket.momentum, bucket.second_moment, bucket.master, bucket.radius,
                     bucket.spectral_vector, grad, lr_t,
-                    group["momentum"], group["beta2"], group["eps"], group["ns_steps"],
-                    ns_dtype, group["hyperball"],
+                    group["momentum"], group["beta2"], group["eps"], group["ns_steps"], ns_dtype,
                 )
                 bucket.momentum.copy_(nm)
                 bucket.second_moment.copy_(ns)
@@ -272,14 +251,12 @@ class NorMuonH(torch.optim.Optimizer):
                     bucket.radius.index_select(0, idx),
                     bucket.spectral_vector.index_select(0, idx),
                     grad, lr_t,
-                    group["momentum"], group["beta2"], group["eps"], group["ns_steps"],
-                    ns_dtype, group["hyperball"],
+                    group["momentum"], group["beta2"], group["eps"], group["ns_steps"], ns_dtype,
                 )
                 bucket.momentum.index_copy_(0, idx, nm)
                 bucket.second_moment.index_copy_(0, idx, ns)
                 bucket.spectral_vector.index_copy_(0, idx, nv)
                 bucket.master.index_copy_(0, idx, proj)
-            # Sync working copies (which may be BF16) from updated FP32 masters
             for p, m in zip(params, proj.unbind(0)):
                 p.data.copy_(m)
         return loss
@@ -292,16 +269,12 @@ class NAdam(torch.optim.Optimizer):
         self,
         params,
         *,
-        lr: float = 5e-3,
+        lr: float = 3e-2,
         momentum: float = 0.95,
         beta2: float = 0.95,
         eps: float = 1e-8,
-        weight_decay: float = 0.0,
     ):
-        super().__init__(
-            params,
-            {"lr": lr, "momentum": momentum, "beta2": beta2, "eps": eps, "weight_decay": weight_decay},
-        )
+        super().__init__(params, {"lr": lr, "momentum": momentum, "beta2": beta2, "eps": eps})
 
     @torch.no_grad()
     def materialize(self) -> None:
@@ -318,13 +291,7 @@ class NAdam(torch.optim.Optimizer):
         loss = None if closure is None else closure()
         self.materialize()
         for group in self.param_groups:
-            mom, beta2, lr, eps, wd = (
-                group["momentum"],
-                group["beta2"],
-                group["lr"],
-                group["eps"],
-                group["weight_decay"],
-            )
+            mom, beta2, lr, eps = group["momentum"], group["beta2"], group["lr"], group["eps"]
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -340,69 +307,12 @@ class NAdam(torch.optim.Optimizer):
                     (1.0 - mom) / (1.0 - mom ** t) * g
                     + mom / (1.0 - mom ** (t + 1)) * m
                 ) / denom
-                updated = p.data.float()
-                if wd != 0.0:
-                    updated.mul_(1.0 - lr * wd)
-                updated.add_(step_vec, alpha=-lr)
-                p.data.copy_(updated)
+                p.data.copy_(p.data.float() - lr * step_vec)
         return loss
 
 
-class MasterAdamW(torch.optim.Optimizer):
-    """AdamW maintaining FP32 masters when working weights run in BF16/FP16."""
-
-    def __init__(self, params, *, lr: float = 3e-4, betas=(0.9, 0.999), eps: float = 1e-8, weight_decay: float = 0.0):
-        super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
-        self._masters: dict[torch.nn.Parameter, Tensor] = {}
-
-    @torch.no_grad()
-    def materialize(self) -> None:
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p not in self._masters:
-                    self._masters[p] = p.detach().float().clone()
-                st = self.state[p]
-                if not st:
-                    st["step"] = 0
-                    st["m"] = torch.zeros_like(self._masters[p])
-                    st["v"] = torch.zeros_like(self._masters[p])
-
-    @torch.no_grad()
-    def step(self, closure=None):
-        loss = None if closure is None else closure()
-        self.materialize()
-        for group in self.param_groups:
-            b1, b2 = group["betas"]
-            lr, eps, wd = group["lr"], group["eps"], group["weight_decay"]
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                st = self.state[p]
-                st["step"] += 1
-                t = st["step"]
-                g = p.grad.detach().float()
-                master = self._masters[p]
-                if wd != 0.0:
-                    master.mul_(1.0 - lr * wd)
-                st["m"].lerp_(g, 1.0 - b1)
-                st["v"].mul_(b2).addcmul_(g, g, value=1.0 - b2)
-                m_hat = st["m"] / (1.0 - b1 ** t)
-                v_hat = st["v"] / (1.0 - b2 ** t)
-                master.addcdiv_(m_hat, v_hat.sqrt().add_(eps), value=-lr)
-                p.data.copy_(master)
-        return loss
-
-
-def build_optimizers(
-    dga_layers: dict[int, torch.nn.Module],
-    *,
-    name: str = "normuonh",
-    lr: float = 5e-3,
-    gain_lr_mult: float = 1.0,
-    weight_decay: float = 0.0,
-    gain_weight_decay: float = 0.0,
-) -> list[torch.optim.Optimizer]:
-    """Build optimizer stack for ``DGALayer`` modules (call before casting working weights to BF16)."""
+def build_optimizers(dga_layers: dict[int, torch.nn.Module], *, lr: float = 3e-2) -> list[torch.optim.Optimizer]:
+    """Build the authoritative NorMuonH + NAdam stack (call before casting working weights to BF16)."""
     matrices = []
     gains = []
     for l in sorted(dga_layers):
@@ -412,168 +322,53 @@ def build_optimizers(
         if mod.q_bias is not None:
             gains.append(mod.q_bias)
 
-    key = name.lower()
-    if key in ("normuonh", "normuonh-free"):
-        opt_m = NorMuonH(
-            [{"params": matrices, "lr": lr, "base_lr": lr, "hyperball": key == "normuonh"}],
-            lr=lr,
-            hyperball=(key == "normuonh"),
-        )
-        opt_g = NAdam(
-            [
-                {
-                    "params": gains,
-                    "lr": lr * gain_lr_mult,
-                    "base_lr": lr * gain_lr_mult,
-                    "weight_decay": gain_weight_decay,
-                }
-            ],
-            lr=lr * gain_lr_mult,
-            weight_decay=gain_weight_decay,
-        )
-        opt_m.materialize()
-        opt_g.materialize()
-        return [opt_m, opt_g]
-    if key == "adamw":
-        opt = MasterAdamW(
-            [
-                {"params": matrices, "lr": lr, "base_lr": lr, "weight_decay": weight_decay},
-                {
-                    "params": gains,
-                    "lr": lr * gain_lr_mult,
-                    "base_lr": lr * gain_lr_mult,
-                    "weight_decay": gain_weight_decay,
-                },
-            ],
-            lr=lr,
-            weight_decay=weight_decay,
-        )
-        opt.materialize()
-        return [opt]
-    raise ValueError(f"Unknown optimizer {name!r}; expected 'normuonh', 'normuonh-free', or 'adamw'")
+    opt_m = NorMuonH([{"params": matrices, "lr": lr, "base_lr": lr}], lr=lr)
+    opt_g = NAdam([{"params": gains, "lr": lr, "base_lr": lr}], lr=lr)
+    opt_m.materialize()
+    opt_g.materialize()
+    return [opt_m, opt_g]
 
 
-RSQRT_FLAT_FRAC = 0.75
-
-
-def resolve_rsqrt_flat_step(
+def resolve_schedule(
     total_steps: int,
     *,
     ref_steps: int | None = None,
-    rsqrt_flat_frac: float = RSQRT_FLAT_FRAC,
-) -> int:
-    """Last 1-indexed step held flat before ``1 / sqrt(t)`` extended-stable decay.
+) -> tuple[int, int, int, int]:
+    """Return ``(warmup_steps, flat_step, decay_start, decay_steps)`` for the WSD+rsqrt schedule.
 
-    Matches ``pretrain-experiment``'s ``RSQRT_FLAT = 0.75`` of the fixed reference length.
-    """
-    ref = total_steps if ref_steps is None else ref_steps
-    if ref < 1:
-        raise ValueError(f"ref_steps must be positive, got {ref}")
-    if rsqrt_flat_frac <= 0:
-        raise ValueError(f"rsqrt_flat_frac must be positive, got {rsqrt_flat_frac}")
-    return max(1, round(rsqrt_flat_frac * ref))
-
-
-def resolve_wsd_spans(
-    total_steps: int,
-    *,
-    ref_steps: int | None = None,
-    warmup: int | None = None,
-    warmup_frac: float = 0.02,
-    warmup_cap: int | None = None,
-    decay_frac: float = 0.25,
-) -> tuple[int, int, int]:
-    """Return ``(warmup_steps, stable_steps, decay_steps)`` summing to ``total_steps``.
-
-    Matches ``pretrain-experiment``'s WSD conventions: warmup is ``round(warmup_frac * ref_steps)``
-    (default 2% of the fixed reference length ``ref_steps``, defaulting to ``total_steps``; optionally
-    capped by ``warmup_cap``), cooldown is ``round(decay_frac * total_steps)`` (default 25%), and
-    stable fills the span between them so every run at or past ``ref_steps`` shares the exact same
-    prefix up to its own cooldown.
+    Matches ``pretrain-experiment``:
+    - ``warmup_steps``: first 2% of the fixed reference length ``ref_steps`` (defaults to ``total_steps``).
+    - ``flat_step``: last 1-indexed step held flat (75% of ``ref_steps``); past it the rate scales as
+      ``sqrt(flat_step / s)``.
+    - ``decay_steps``: final 25% of ``total_steps``, cooled as ``1 - sqrt(u)`` to ``0`` starting after
+      ``decay_start = total_steps - decay_steps``.
     """
     if total_steps < 1:
         raise ValueError(f"total_steps must be positive, got {total_steps}")
     ref = total_steps if ref_steps is None else ref_steps
     if ref < 1:
         raise ValueError(f"ref_steps must be positive, got {ref}")
-    decay_steps = max(1, round(total_steps * decay_frac)) if decay_frac > 0 else 0
-    if warmup is not None:
-        warmup_steps = max(0, warmup)
-    elif warmup_frac > 0:
-        warmup_steps = max(1, round(ref * warmup_frac))
-        if warmup_cap is not None and warmup_cap > 0:
-            warmup_steps = min(warmup_cap, warmup_steps)
-    else:
-        warmup_steps = 0
-    if warmup_steps + decay_steps > total_steps:
-        warmup_steps = max(0, total_steps - decay_steps)
-    stable_steps = total_steps - warmup_steps - decay_steps
-    return warmup_steps, stable_steps, decay_steps
+    decay_steps = max(1, round(total_steps * COOLDOWN_FRAC))
+    warmup_steps = min(max(1, round(ref * WARMUP_FRAC)), max(0, total_steps - decay_steps))
+    flat_step = max(1, round(ref * RSQRT_FLAT_FRAC))
+    decay_start = total_steps - decay_steps
+    return warmup_steps, flat_step, decay_start, decay_steps
 
 
-def lr_multiplier(
-    step: int,
-    total_steps: int,
-    *,
-    ref_steps: int | None = None,
-    warmup: int | None = None,
-    warmup_frac: float = 0.02,
-    warmup_cap: int | None = None,
-    schedule: str = "wsd",
-    lr_shape: str = "rsqrt",
-    rsqrt_flat_frac: float = RSQRT_FLAT_FRAC,
-    decay_frac: float = 0.25,
-    min_ratio: float = 0.0,
-) -> float:
-    """Learning-rate schedule multiplier at 0-indexed ``step`` (1-indexed ``s = step + 1``).
-
-    - ``wsd`` (default, matching ``pretrain-experiment``): linear warmup over ``warmup_frac`` (2%)
-      of the fixed reference length ``ref_steps``, stable phase, and ``1 - sqrt(t)`` cooldown over
-      the final ``decay_frac`` (25%) of ``total_steps`` down to ``min_ratio`` (default ``0.0``).
-      Under ``lr_shape="rsqrt"`` (default), this envelope is multiplied by the continuous
-      ``1 / sqrt(t)`` rate ramp that holds ``1.0`` through the first ``rsqrt_flat_frac`` (75%) of
-      ``ref_steps`` and runs ``sqrt(flat / s)`` thereafter. Under ``lr_shape="flat"``, the rate
-      ramp is ``1.0`` everywhere.
-    - ``cosine``: linear warmup followed by cosine decay down to ``min_ratio``.
-    """
+def lr_multiplier(step: int, total_steps: int, *, ref_steps: int | None = None) -> float:
+    """Learning-rate multiplier at 0-indexed ``step`` (1-indexed ``s = step + 1``)."""
     s = step + 1
-    warmup_steps, stable_steps, decay_steps = resolve_wsd_spans(
-        total_steps,
-        ref_steps=ref_steps,
-        warmup=warmup,
-        warmup_frac=warmup_frac,
-        warmup_cap=warmup_cap,
-        decay_frac=decay_frac,
+    warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(
+        total_steps, ref_steps=ref_steps
     )
     if warmup_steps > 0 and s <= warmup_steps:
         env = s / warmup_steps
-    elif schedule == "cosine":
-        rem = max(1, total_steps - warmup_steps)
-        progress = min(1.0, (s - warmup_steps) / rem)
-        env = min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
-    elif schedule == "wsd":
-        decay_start = warmup_steps + stable_steps
-        if s <= decay_start or decay_steps == 0:
-            env = 1.0
-        else:
-            t = min(1.0, (s - decay_start) / decay_steps)
-            env = min_ratio + (1.0 - min_ratio) * (1.0 - math.sqrt(t))
+    elif s <= decay_start:
+        env = 1.0
     else:
-        raise ValueError(f"Unknown schedule {schedule!r}; expected 'wsd' or 'cosine'")
-
-    if lr_shape == "flat":
-        ramp = 1.0
-    elif lr_shape == "rsqrt":
-        if schedule == "wsd":
-            flat = resolve_rsqrt_flat_step(
-                total_steps, ref_steps=ref_steps, rsqrt_flat_frac=rsqrt_flat_frac
-            )
-            ramp = 1.0 if s <= flat else math.sqrt(flat / s)
-        else:
-            ramp = 1.0
-    else:
-        raise ValueError(f"Unknown lr_shape {lr_shape!r}; expected 'rsqrt' or 'flat'")
-
+        u = min(1.0, (s - decay_start) / decay_steps)
+        env = 1.0 - math.sqrt(u)
+    ramp = 1.0 if s <= flat_step else math.sqrt(flat_step / s)
     return env * ramp
 
 

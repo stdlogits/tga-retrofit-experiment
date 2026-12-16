@@ -1,13 +1,11 @@
 """Stage 3 — Fast cached local distillation and evaluation for pre-norm SiLU DGA (NoPE).
 
 Trains every target attention layer locally against the frozen teacher's attention probabilities
-``KL(A_T || A_S)`` directly from ``TeacherCache`` (without running the full 2B+ teacher model per
-step). All layers update in parallel with ``NorMuonH`` (packed shape buckets, Hyperball retraction
-on ``q_proj``/``k_proj``) + ``NAdam`` (on ``q_gain``).
-
-After distillation, freezes the pinned running statistics and threshold into ``(k_proj_frozen,
-k_bias_frozen)`` and optionally runs batched BF16 end-to-end evaluation (next-token KL and Δloss
-on held-out docs) comparing untrained, pinned-eval, and frozen-exported models.
+``KL(A_T || A_S)`` directly from ``TeacherCache`` using packed-bucket ``NorMuonH`` (Hyperball on
+``q_proj``/``k_proj``) + ``NAdam`` (on ``q_gain``) under the ``pretrain-experiment`` WSD+rsqrt
+schedule (2% warmup and ``1/sqrt(t)`` decay past 75% of ``ref_steps``, plus 25% ``1 - sqrt(u)``
+cooldown to 0). After distillation, ``freeze()`` folds pinning stats and threshold ``b`` (default
+``0.0``) into ``(k_proj_frozen, k_bias_frozen)``.
 """
 
 from __future__ import annotations
@@ -29,17 +27,14 @@ from .adapter import (
     parse_dtype,
 )
 from .cache import DEFAULT_N_EVAL_E2E, DEFAULT_N_EVAL_LAYER, TeacherCache
-from .dga import DGALayer
+from .dga import DEFAULT_THRESHOLD, DGALayer
 from .ica import make_control_basis
-from .optim import (
-    RSQRT_FLAT_FRAC,
-    build_optimizers,
-    lr_multiplier,
-    resolve_rsqrt_flat_step,
-    resolve_wsd_spans,
-    set_lr_multiplier,
-)
+from .optim import build_optimizers, lr_multiplier, resolve_schedule, set_lr_multiplier
 from .paths import SUMMARY, ica_path, model_stem, run_dir
+
+DEFAULT_LR = 3e-2
+DEFAULT_BATCH_SIZE = 16
+DEFAULT_STEPS = 4000
 
 
 def kl_rows(lp_t: Tensor, lp_s: Tensor) -> Tensor:
@@ -60,20 +55,14 @@ def pr_abs(w: Tensor) -> Tensor:
 
 
 def dga_work_pr(lp: Tensor, q: Tensor, k: Tensor, scaling: float, skip: int) -> float:
-    """Mean query work participation ratio over channels in a DGA layer.
-
-    Exact decomposition of logit pull over uniform causal look-back:
-        ``w_{h,t,c} = scaling * q_{h,t,c} * (E_A[k_c] - mean_{s<=t} k_c)``.
-    """
-    A = lp.exp()  # [B, H, T, T]
+    """Mean query work participation ratio over channels in a DGA layer."""
+    A = lp.exp()
     B, H, T, HD = q.shape
     KV = k.shape[1]
     G = H // KV
     n = torch.arange(1, T + 1, device=k.device, dtype=k.dtype)[None, None, :, None]
-    cm = k.cumsum(dim=2) / n  # [B, KV, T, HD]
-    # [B, KV, G, T, T] @ [B, KV, 1, T, HD] -> [B, KV, G, T, HD]
-    Ag = A.view(B, KV, G, T, T)
-    dk = torch.matmul(Ag, k.unsqueeze(2)) - cm.unsqueeze(2)
+    cm = k.cumsum(dim=2) / n
+    dk = torch.matmul(A.view(B, KV, G, T, T), k.unsqueeze(2)) - cm.unsqueeze(2)
     w = (q.view(B, KV, G, T, HD) * dk) * scaling
     return pr_abs(w[:, :, :, skip:]).mean().item()
 
@@ -81,22 +70,19 @@ def dga_work_pr(lp: Tensor, q: Tensor, k: Tensor, scaling: float, skip: int) -> 
 def _load_bases_for_init(
     cache: TeacherCache,
     basis_kind: str,
-    key_space: str,
     device: torch.device,
 ) -> dict[int, list[dict[str, Tensor | int]]]:
     """Load or build per-layer, per-KV-head basis dicts for ``basis_kind``."""
     kind = basis_kind.lower()
     ica_data = None
     if kind in ("ica", "ica-neg"):
-        p = ica_path(cache.model_id, cache.seq_len, key_space=key_space)
+        p = ica_path(cache.model_id, cache.seq_len)
         if not p.exists():
             raise FileNotFoundError(f"ICA basis not found at {p}; run `dga-retrofit ica` first")
         ica_data = torch.load(p, weights_only=False)["bases"]
 
     out: dict[int, list[dict[str, Tensor | int]]] = {}
     even_idx = cache.calib_fit_indices
-    apply_norms = key_space == "post_norm"
-
     for l in cache.att_layers:
         sp = cache.specs[l]
         if ica_data is not None:
@@ -107,9 +93,7 @@ def _load_bases_for_init(
         else:
             ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=cache.dtype).to(device)
             xe = cache.load_x(l, even_idx, device=device)
-            _, ke = ta.qk(xe, apply_norms=apply_norms)
-            if not apply_norms and ta.k_gain is not None:
-                ke = ke * ta.k_gain[None, None]
+            _, ke = ta.qk(xe, apply_norms=True)
             ke = ke[:, cache.skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
             out[l] = [
                 make_control_basis(ke[:, g], kind, seed=100 * l + g)
@@ -184,9 +168,8 @@ def evaluate_local(
     for l, st in was_training.items():
         students[l].train(st)
 
-    mean_kl = sum(m["kl"] for m in layer_metrics.values()) / len(layer_metrics)
     return {
-        "mean_layer_kl": mean_kl,
+        "mean_layer_kl": sum(m["kl"] for m in layer_metrics.values()) / len(layer_metrics),
         "dWq": dq_sum / len(layer_metrics),
         "dWk": dk_sum / len(layer_metrics),
         "layers": layer_metrics,
@@ -201,7 +184,7 @@ def evaluate_e2e(
     teacher_logps: list[Tensor] | None,
     *,
     n_eval: int = DEFAULT_N_EVAL_E2E,
-    batch_size: int = 4,
+    batch_size: int = 8,
     device: torch.device,
 ) -> tuple[dict[str, float], list[Tensor]]:
     """Batched end-to-end next-token KL and Δloss on held-out odd docs."""
@@ -209,7 +192,6 @@ def evaluate_e2e(
     skip = cache.skip
     t0 = time.time()
 
-    # Compute & cache teacher log-probs once across stages
     if teacher_logps is None:
         teacher_logps = []
         for start in range(0, len(eval_idx), batch_size):
@@ -235,23 +217,12 @@ def evaluate_e2e(
     return {"kl": kl_sum / max(1, count), "dloss": dl_sum / max(1, count), "secs": time.time() - t0}, teacher_logps
 
 
-def _layer_step_kl(student: DGALayer, x: Tensor, lp_t: Tensor, mask: Tensor, skip: int) -> tuple[Tensor, Tensor]:
+def _layer_step(student: DGALayer, x: Tensor, lp_t: Tensor, mask: Tensor, skip: int) -> Tensor:
     lp_s = student.attn_logp(x, mask, return_all=False)
-    kl = kl_rows(lp_t, lp_s)[..., skip:].mean()
-    return kl, kl
+    return kl_rows(lp_t, lp_s)[..., skip:].mean()
 
 
-def _layer_step_zloss(
-    student: DGALayer, x: Tensor, lp_t: Tensor, mask: Tensor, skip: int, z_loss: float
-) -> tuple[Tensor, Tensor]:
-    lp_s, lse = student.attn_logp(x, mask, return_all=False, return_lse=True)
-    kl = kl_rows(lp_t, lp_s)[..., skip:].mean()
-    z_pen = lse[..., skip:].square().mean()
-    return kl + z_loss * z_pen, kl
-
-
-_compiled_layer_step_kl = torch.compile(_layer_step_kl, fullgraph=True, mode="max-autotune-no-cudagraphs")
-_compiled_layer_step_zloss = torch.compile(_layer_step_zloss, fullgraph=True, mode="max-autotune-no-cudagraphs")
+_compiled_layer_step = torch.compile(_layer_step, fullgraph=True, mode="max-autotune-no-cudagraphs")
 
 
 def distill(
@@ -259,31 +230,14 @@ def distill(
     *,
     run_name: str | None = None,
     basis: str = "ica",
-    key_space: str = "post_norm",
-    threshold: float = 1.0,
-    pin: bool = True,
-    pin_momentum: float = 0.05,
-    steps: int = 1000,
+    threshold: float = DEFAULT_THRESHOLD,
+    steps: int = DEFAULT_STEPS,
     ref_steps: int | None = None,
-    batch_size: int = 4,
-    optimizer: str = "normuonh",
-    lr: float = 3e-2,
-    gain_lr_mult: float = 1.0,
-    weight_decay: float = 0.0,
-    gain_weight_decay: float = 0.0,
-    z_loss: float = 0.0,
-    schedule: str = "wsd",
-    lr_shape: str = "rsqrt",
-    rsqrt_flat_frac: float = RSQRT_FLAT_FRAC,
-    warmup: int | None = None,
-    warmup_frac: float = 0.02,
-    warmup_cap: int | None = None,
-    decay_frac: float = 0.25,
-    min_lr_ratio: float = 0.0,
-    grad_clip: float = 1.0,
-    eval_every: int = 200,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    lr: float = DEFAULT_LR,
+    eval_every: int = 500,
     eval_e2e: bool = True,
-    e2e_batch_size: int = 4,
+    e2e_batch_size: int = 8,
     n_eval_e2e: int = DEFAULT_N_EVAL_E2E,
     n_eval_layer: int = DEFAULT_N_EVAL_LAYER,
     dtype_name: str = "auto",
@@ -294,37 +248,21 @@ def distill(
     """Stages 2 + 3: absorb ICA into NoPE pre-norm SiLU DGA layers and locally distill."""
     device = torch.device(device_name) if device_name else default_device()
     compute_dtype = parse_dtype(dtype_name, device)
-    name = run_name or f"{basis}_b{threshold:+.1f}_{'pin' if pin else 'unpin'}_{optimizer}_s{steps}"
+    effective_ref = steps if ref_steps is None else ref_steps
+    warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=effective_ref)
+    name = run_name or f"{basis}_b{threshold:+.1f}_s{steps}"
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
     SUMMARY.mkdir(parents=True, exist_ok=True)
 
-    effective_ref = steps if ref_steps is None else ref_steps
-    warmup_steps, stable_steps, decay_steps = resolve_wsd_spans(
-        steps,
-        ref_steps=effective_ref,
-        warmup=warmup,
-        warmup_frac=warmup_frac,
-        warmup_cap=warmup_cap,
-        decay_frac=decay_frac,
-    )
-    flat_step = (
-        resolve_rsqrt_flat_step(steps, ref_steps=effective_ref, rsqrt_flat_frac=rsqrt_flat_frac)
-        if schedule == "wsd" and lr_shape == "rsqrt"
-        else None
-    )
     t0 = time.time()
-    ramp_desc = f" {lr_shape}(flat={flat_step}/ref={effective_ref})" if flat_step is not None else f" {lr_shape}"
     log(
         f"=== Stage 2+3 Distill: {cache.model_id} | run={name} | basis={basis} b={threshold:+.1f} "
-        f"pin={pin} opt={optimizer} lr={lr:g} gain_lr_mult={gain_lr_mult:g} wd={weight_decay:g} "
-        f"gain_wd={gain_weight_decay:g} zloss={z_loss:g} clip={grad_clip:g} steps={steps} "
-        f"({schedule}{ramp_desc} {warmup_steps}/{stable_steps}/{decay_steps}) "
+        f"lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
         f"B={batch_size} dtype={compute_dtype} dev={device} ==="
     )
 
-    # 1. Build lightweight TeacherAttention + ICA-absorbed DGALayer per target attention layer
-    bases = _load_bases_for_init(cache, basis, key_space, device)
+    bases = _load_bases_for_init(cache, basis, device)
     teachers: dict[int, TeacherAttention] = {}
     students: dict[int, DGALayer] = {}
     masks: dict[int, Tensor] = {}
@@ -338,12 +276,7 @@ def distill(
         ropes[l] = cache.rope_on(l, device)
         ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=compute_dtype).to(device)
         st = DGALayer.from_teacher_and_basis(
-            sp,
-            cache.teacher_weights[l],
-            bases[l],
-            threshold=threshold,
-            pin=pin,
-            pin_momentum=pin_momentum,
+            sp, cache.teacher_weights[l], bases[l], threshold=threshold
         ).to(device)
         x_cal = cache.load_x(l, calib_batch, device=device)
         cal_info = st.calibrate_init(ta, x_cal, ropes[l][0], ropes[l][1], masks[l], cache.skip)
@@ -353,26 +286,16 @@ def distill(
         log(f"  init L{l}: q_gain mean={cal_info['mean_q_gain']:.2f} "
             f"[{cal_info['min_q_gain']:.2f}, {cal_info['max_q_gain']:.2f}]")
 
-    # 2. Build optimizers while weights are still FP32 (materializes FP32 masters + Hyperball radii)
-    optimizers = build_optimizers(
-        students,
-        name=optimizer,
-        lr=lr,
-        gain_lr_mult=gain_lr_mult,
-        weight_decay=weight_decay,
-        gain_weight_decay=gain_weight_decay,
-    )
+    optimizers = build_optimizers(students, lr=lr)
     for st in students.values():
         st.cast_working_weights(compute_dtype)
 
-    # 3. Initial local evaluation (untrained)
     init_local = evaluate_local(
         cache, teachers, students, masks, ropes, init_weights,
         n_eval=n_eval_layer, batch_size=max(batch_size, 8), device=device,
     )
     log(f"  init local: mean_layer_kl={init_local['mean_layer_kl']:.4f}")
 
-    # Optional: load full LM for end-to-end eval (kept off device during local loop if needed, or on unified RAM)
     adapter = None
     teacher_logps = None
     init_e2e = None
@@ -386,7 +309,6 @@ def distill(
         )
         log(f"  init e2e: KL={init_e2e['kl']:.4f} Δloss={init_e2e['dloss']:+.4f} ({init_e2e['secs']:.1f}s)")
 
-    # 4. Local distillation loop (compiled per-layer step on CUDA)
     skip = cache.skip
     train_idx = cache.train_indices
     n_train = len(train_idx)
@@ -401,19 +323,12 @@ def distill(
         start = (step_i * batch_size) % n_train
         if start + batch_size <= n_train:
             return [train_idx[i] for i in perm[start : start + batch_size]]
-        # Wrap around with a fresh deterministic permutation
         rem = [train_idx[i] for i in perm[start:]]
         perm = torch.randperm(n_train, generator=gen).tolist()
         rem.extend(train_idx[i] for i in perm[: batch_size - len(rem)])
         return rem
 
-    use_cuda = device.type == "cuda"
-    if z_loss > 0.0:
-        step_fn = _compiled_layer_step_zloss if use_cuda else _layer_step_zloss
-    else:
-        step_fn = _compiled_layer_step_kl if use_cuda else _layer_step_kl
-
-    all_params = [p for st in students.values() for p in st.parameters()]
+    step_fn = _compiled_layer_step if device.type == "cuda" else _layer_step
     for st in students.values():
         st.train()
 
@@ -423,7 +338,6 @@ def distill(
     running_loss = 0.0
     log_every = max(1, min(20, steps // 10)) if steps >= 10 else 1
 
-    # Overlap memmap reads + H2D transfer for step s+1 with GPU compute for step s
     with ThreadPoolExecutor(max_workers=1) as prefetcher:
         def _fetch(batch_ids: list[int]) -> dict[int, Tensor]:
             return {l: cache.load_x(l, batch_ids, device=device) for l in cache.att_layers}
@@ -434,19 +348,7 @@ def distill(
             if step + 1 < steps:
                 fut = prefetcher.submit(_fetch, _next_batch(step + 1))
 
-            mult = lr_multiplier(
-                step,
-                steps,
-                ref_steps=effective_ref,
-                warmup=warmup,
-                warmup_frac=warmup_frac,
-                warmup_cap=warmup_cap,
-                schedule=schedule,
-                lr_shape=lr_shape,
-                rsqrt_flat_frac=rsqrt_flat_frac,
-                decay_frac=decay_frac,
-                min_ratio=min_lr_ratio,
-            )
+            mult = lr_multiplier(step, steps, ref_steps=effective_ref)
             set_lr_multiplier(optimizers, mult)
 
             for opt in optimizers:
@@ -458,15 +360,10 @@ def distill(
                 cos, sin = ropes[l]
                 with torch.no_grad():
                     lp_t, _, _ = teachers[l].attn_logp(x, cos, sin, masks[l])
-                if z_loss > 0.0:
-                    loss_l, kl_l = step_fn(students[l], x, lp_t, masks[l], skip, z_loss)
-                else:
-                    loss_l, kl_l = step_fn(students[l], x, lp_t, masks[l], skip)
+                loss_l = step_fn(students[l], x, lp_t, masks[l], skip)
                 loss_l.backward()
-                total_loss_val += kl_l.item()
+                total_loss_val += loss_l.item()
 
-            if grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(all_params, grad_clip)
             for opt in optimizers:
                 opt.step()
 
@@ -477,9 +374,8 @@ def distill(
                 hist_local.append(avg)
                 running_loss = 0.0
                 dt = time.time() - t_train
-                ms_step = 1000.0 * dt / (step + 1)
                 log(f"  step {step + 1:4d}/{steps} | sum_kl={avg:.4f} (mean={avg / len(students):.4f}) | "
-                    f"lr_mult={mult:.3f} | {ms_step:.1f} ms/step ({dt:.1f}s)")
+                    f"lr_mult={mult:.3f} | {1000.0 * dt / (step + 1):.1f} ms/step ({dt:.1f}s)")
 
             if eval_every > 0 and (step + 1) % eval_every == 0 and (step + 1) < steps:
                 ev = evaluate_local(
@@ -493,7 +389,6 @@ def distill(
     train_secs = time.time() - t_train
     log(f"  finished {steps} local steps in {train_secs:.1f}s ({1000.0 * train_secs / max(1, steps):.1f} ms/step)")
 
-    # 5. Final evaluation: both unfrozen-eval AND frozen-exported
     final_local = evaluate_local(
         cache, teachers, students, masks, ropes, init_weights,
         n_eval=n_eval_layer, batch_size=max(batch_size, 8), device=device,
@@ -518,7 +413,6 @@ def distill(
         log(f"  final e2e (pinned): KL={final_e2e['kl']:.4f} Δloss={final_e2e['dloss']:+.4f}")
         log(f"  final e2e (frozen): KL={frozen_e2e['kl']:.4f} Δloss={frozen_e2e['dloss']:+.4f}")
 
-    # 6. Save checkpoint & compact summary
     config = {
         "model_id": cache.model_id,
         "run_name": name,
@@ -526,31 +420,15 @@ def distill(
         "skip": cache.skip,
         "att_layers": cache.att_layers,
         "basis": basis,
-        "key_space": key_space,
         "threshold": threshold,
-        "pin": pin,
-        "pin_momentum": pin_momentum,
         "steps": steps,
         "ref_steps": effective_ref,
-        "batch_size": batch_size,
-        "optimizer": optimizer,
-        "lr": lr,
-        "gain_lr_mult": gain_lr_mult,
-        "weight_decay": weight_decay,
-        "gain_weight_decay": gain_weight_decay,
-        "z_loss": z_loss,
-        "schedule": schedule,
-        "lr_shape": lr_shape,
-        "rsqrt_flat_frac": rsqrt_flat_frac,
-        "flat_step": flat_step,
         "warmup_steps": warmup_steps,
-        "stable_steps": stable_steps,
+        "flat_step": flat_step,
+        "decay_start": decay_start,
         "decay_steps": decay_steps,
-        "warmup_frac": warmup_frac,
-        "warmup_cap": warmup_cap,
-        "decay_frac": decay_frac,
-        "min_lr_ratio": min_lr_ratio,
-        "grad_clip": grad_clip,
+        "batch_size": batch_size,
+        "lr": lr,
         "dtype": str(compute_dtype),
         "device": str(device),
         "seed": seed,
@@ -592,28 +470,12 @@ def distill(
 
 def _format_distill_report(m: dict, att_layers: list[int]) -> str:
     cfg = m["config"]
-    extras = []
-    if cfg.get("lr_shape") == "rsqrt":
-        extras.append(f"rsqrt(ref={cfg.get('ref_steps', cfg['steps'])}, flat={cfg.get('flat_step')})")
-    elif cfg.get("lr_shape"):
-        extras.append(cfg["lr_shape"])
-    if cfg.get("gain_lr_mult", 1.0) != 1.0:
-        extras.append(f"gain_lr_mult={cfg['gain_lr_mult']:g}")
-    if cfg.get("weight_decay", 0.0) != 0.0:
-        extras.append(f"wd={cfg['weight_decay']:g}")
-    if cfg.get("gain_weight_decay", 0.0) != 0.0:
-        extras.append(f"gain_wd={cfg['gain_weight_decay']:g}")
-    if cfg.get("z_loss", 0.0) != 0.0:
-        extras.append(f"zloss={cfg['z_loss']:g}")
-    if cfg.get("grad_clip", 1.0) != 1.0:
-        extras.append(f"clip={cfg['grad_clip']:g}")
-    extra_str = (", " + ", ".join(extras)) if extras else ""
     lines = [
         f"# DGA Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
         "",
         (f"Architecture: NoPE + pre-norm key SiLU (condition `s`), ICA absorbed into `W_q`/`W_k`. "
-        f"Basis `{cfg['basis']}` (`{cfg['key_space']}`), `b = {cfg['threshold']:+.1f}`, "
-        f"pin `{cfg['pin']}`, `{cfg['optimizer']}` (`lr={cfg['lr']:g}`, `{cfg['schedule']}`{extra_str}), "
+        f"Basis `{cfg['basis']}`, `b = {cfg['threshold']:+.1f}`, `NorMuonH` + `NAdam` (`lr={cfg['lr']:g}`, "
+        f"WSD+rsqrt `ref={cfg['ref_steps']}`, `flat={cfg['flat_step']}`), "
         f"`{cfg['steps']}` local steps × batch `{cfg['batch_size']}` ({m['train_secs']:.1f}s, {m['ms_per_step']:.1f} ms/step)."),
         "",
         "## Summary",

@@ -17,11 +17,13 @@ The standardized four-stage pipeline (`dga-retrofit`, or `python -m dga_retrofit
    `head_dim` keys (exact invertible completion when rank-deficient), orients each component by its skew, and saves the
    rotation basis `W`, `Winv`, `mu`, `tau`, `s`.
 3. **NoPE + pre-norm key SiLU + local distillation (`distill`)**: absorbs the ICA rotation directly into `W_k` and
-   `W_q` at initialization, removes RoPE (NoPE), places pinned pre-norm SiLU on keys (`k = rms_normalize(silu(z - b))`)
-   and per-head `HeadRMSNorm` on queries, and trains each attention layer locally against the original teacher's
-   attention probabilities `KL(A_T || A_S)` with `NorMuonH` (Hyperball on `W_q`, `W_k`) + `NAdam` (on `q_gain`), using
-   cached teacher inputs. After distillation, `freeze()` folds the pinned running stats and threshold `b` into
-   `k_proj` + `k_bias`, yielding pure condition-`s` inference with no extra basis matrices.
+   `W_q` at initialization, removes RoPE (NoPE), places pinned pre-norm SiLU on keys (`k = rms_normalize(silu(z - b))`,
+   ratified default `b = 0.0`) and per-head `HeadRMSNorm` on queries, and trains each attention layer locally against
+   the original teacher's attention probabilities `KL(A_T || A_S)` with `NorMuonH` (Hyperball on `W_q`, `W_k`) +
+   `NAdam` (on `q_gain`) at `lr = 0.03`, `batch_size = 16`, under the `pretrain-experiment` WSD+`rsqrt` schedule (2%
+   warmup and `1/sqrt(t)` decay past 75% of `--ref-steps`, plus 25% `1 - sqrt(u)` cooldown to 0), using cached teacher
+   inputs. After distillation, `freeze()` folds the pinned running stats and threshold `b` into `k_proj` + `k_bias`,
+   yielding pure condition-`s` inference with no extra basis matrices.
 4. **Lens read and interpret (`interpret`)**: collects unit firing rates, work shares, top key contexts, and top
    attention events in the frozen retrofitted model's own forward pass, then reads every unit's key and query rows
    directly through `neuron_lens`'s S-lens and R-lens in the residual's metric.

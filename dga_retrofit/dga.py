@@ -8,7 +8,7 @@ sets each head's logit temperature and per-channel scaling.
 During distillation (``frozen=False``):
     k_raw = F.linear(x, k_proj).view(B, T, K, HD)
     z     = pin(k_raw)                     # batch mean/std in train (grad through stats), EMA in eval
-    k     = rms_normalize(silu(z - b))     # weightless RMSNorm after SiLU
+    k     = rms_normalize(silu(z - b))     # weightless RMSNorm after SiLU (default b = 0.0)
     q     = rms_normalize(F.linear(x, q_proj, q_bias).view(B, T, H, HD)) * q_gain
 
 After distillation, ``freeze()`` folds ``(pin_mean, pin_var, b)`` directly into ``(k_proj, k_bias)``:
@@ -28,7 +28,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .adapter import AttnSpec, TeacherAttention
+from .adapter import AttnSpec, TeacherAttention, apply_rope
+
+DEFAULT_THRESHOLD = 0.0
+PIN_MOMENTUM = 0.05
+PIN_EPS = 1e-5
 
 
 def rms_normalize(x: Tensor, eps: float = 1e-6) -> Tensor:
@@ -57,26 +61,23 @@ def absorb_ica_weights(
     bq0 = None if teacher_w["bq"] is None else teacher_w["bq"].double().view(hq, hd)
 
     Wk_list = []
-    Wq_list = [None] * hq
-    bq_list = [None] * hq if bq0 is not None else None
+    Wq_list: list[Tensor | None] = [None] * hq
+    bq_list: list[Tensor | None] | None = [None] * hq if bq0 is not None else None
 
     for g in range(hkv):
         p = bases_per_kv[g]
-        W = p["W"].double()       # [hd, hd]
-        Winv = p["Winv"].double() # [hd, hd]
-        tau = p["tau"].double()   # [hd]
-        s = p["s"].double()       # [hd]
+        W = p["W"].double()
+        Winv = p["Winv"].double()
+        tau = p["tau"].double()
+        s = p["s"].double()
 
         gk = torch.ones(hd, dtype=torch.float64) if k_gain is None else k_gain[g].double()
-        Wk_eff = gk[:, None] * Wk0[g]  # [hd, d]
-        M_k = (s / tau)[:, None] * W   # [hd, hd]
-        Wk_list.append(M_k @ Wk_eff)
+        Wk_list.append(((s / tau)[:, None] * W) @ (gk[:, None] * Wk0[g]))
 
-        M_q = (s * tau)[:, None] * Winv.T  # [hd, hd]
+        M_q = (s * tau)[:, None] * Winv.T
         for h in range(g * G, (g + 1) * G):
             gq = torch.ones(hd, dtype=torch.float64) if q_gain is None else q_gain[h].double()
-            Wq_eff = gq[:, None] * Wq0[h]
-            Wq_list[h] = M_q @ Wq_eff
+            Wq_list[h] = M_q @ (gq[:, None] * Wq0[h])
             if bq_list is not None:
                 bq_list[h] = M_q @ (gq * bq0[h])
 
@@ -93,17 +94,13 @@ class DGALayer(nn.Module):
         self,
         spec: AttnSpec,
         *,
-        threshold: float = 1.0,
-        pin: bool = True,
-        pin_momentum: float = 0.05,
-        pin_eps: float = 1e-5,
+        threshold: float = DEFAULT_THRESHOLD,
+        pin_eps: float = PIN_EPS,
         norm_eps: float | None = None,
     ):
         super().__init__()
         self.spec = spec
         self.threshold = float(threshold)
-        self.pin_enabled = bool(pin)
-        self.pin_momentum = float(pin_momentum)
         self.pin_eps = float(pin_eps)
         self.norm_eps = float(norm_eps if norm_eps is not None else spec.q_norm_eps)
         self.frozen = False
@@ -117,10 +114,8 @@ class DGALayer(nn.Module):
         else:
             self.register_parameter("q_bias", None)
 
-        # Running statistics for the pinned gate (always FP32)
         self.register_buffer("pin_mean", torch.zeros(hkv, hd, dtype=torch.float32))
         self.register_buffer("pin_var", torch.ones(hkv, hd, dtype=torch.float32))
-        # Optional frozen bias when exported (None while unfrozen)
         self.register_buffer("k_bias_frozen", None)
 
     @classmethod
@@ -130,11 +125,9 @@ class DGALayer(nn.Module):
         teacher_w: dict[str, Tensor | None],
         bases_per_kv: list[dict[str, Tensor | int]],
         *,
-        threshold: float = 1.0,
-        pin: bool = True,
-        pin_momentum: float = 0.05,
+        threshold: float = DEFAULT_THRESHOLD,
     ) -> DGALayer:
-        layer = cls(spec, threshold=threshold, pin=pin, pin_momentum=pin_momentum)
+        layer = cls(spec, threshold=threshold)
         Wq_init, Wk_init, bq_init = absorb_ica_weights(spec, teacher_w, bases_per_kv)
         with torch.no_grad():
             layer.q_proj.copy_(Wq_init)
@@ -153,36 +146,24 @@ class DGALayer(nn.Module):
         mask: Tensor,
         skip: int,
     ) -> dict[str, float]:
-        """Initialize ``pin_mean``, ``pin_var``, and per-head ``q_gain`` scale on calibration docs.
-
-        Sets ``pin_mean`` and ``pin_var`` to exact empirical pre-SiLU statistics on ``x_calib[:, skip:]``,
-        and sets each head's uniform ``q_gain[h]`` scalar so the untrained student's causal logit scale
-        matches the teacher's logit scale (preventing cold-start softmax temperature mismatch).
-        """
+        """Initialize ``pin_mean``, ``pin_var``, and per-head ``q_gain`` scale on calibration docs."""
         sp = self.spec
         B, T, _ = x_calib.shape
         device = self.q_proj.device
         x = x_calib.to(device=device, dtype=self.k_proj.dtype)
 
-        # 1. Exact initial pinning statistics
         k_raw = F.linear(x, self.k_proj).view(B, T, sp.kv_heads, sp.head_dim).float()
         k_valid = k_raw[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim)
         self.pin_mean.copy_(k_valid.mean(dim=0))
         self.pin_var.copy_(k_valid.var(dim=0, unbiased=False).clamp_min(1e-6))
 
-        # 2. Match per-head logit temperature against teacher on valid causal entries
         q_raw = F.linear(x, self.q_proj, self.q_bias).view(B, T, sp.q_heads, sp.head_dim).float()
-        q_unit = rms_normalize(q_raw, self.norm_eps).transpose(1, 2)  # [B, H, T, HD]
-        if self.pin_enabled:
-            z = (k_raw - self.pin_mean) * torch.rsqrt(self.pin_var + self.pin_eps)
-        else:
-            z = k_raw - self.pin_mean
-        k_dga = rms_normalize(F.silu(z - self.threshold), self.norm_eps).transpose(1, 2)  # [B, KV, T, HD]
+        q_unit = rms_normalize(q_raw, self.norm_eps).transpose(1, 2)
+        z = (k_raw - self.pin_mean) * torch.rsqrt(self.pin_var + self.pin_eps)
+        k_dga = rms_normalize(F.silu(z - self.threshold), self.norm_eps).transpose(1, 2)
         k_rep = k_dga.repeat_interleave(sp.gqa_groups, dim=1) if sp.gqa_groups > 1 else k_dga
 
-        # Teacher logits
         qh_t, kh_t = teacher.qk(x_calib.to(device), apply_norms=True)
-        from .adapter import apply_rope
         qt_t = apply_rope(qh_t.transpose(1, 2), cos, sin)
         kt_t = apply_rope(kh_t.transpose(1, 2), cos, sin)
         if sp.gqa_groups > 1:
@@ -190,20 +171,16 @@ class DGALayer(nn.Module):
         lg_t = torch.matmul(qt_t, kt_t.transpose(-1, -2)) * sp.scaling
         lg_s = torch.matmul(q_unit, k_rep.transpose(-1, -2)) * sp.scaling
 
-        # Restrict to causal valid query positions >= skip
         valid_mask = mask.clone()
         valid_mask[:skip, :] = False
         scales = []
         for h in range(sp.q_heads):
-            lt = lg_t[:, h][:, valid_mask]  # [B, M]
+            lt = lg_t[:, h][:, valid_mask]
             ls = lg_s[:, h][:, valid_mask]
-            # Per-row (per-query) centred logit std ratio, since softmax ignores additive row shifts
-            # Approximate via overall variance on valid pairs; robust and positive
             lt_c = lt - lt.mean(dim=-1, keepdim=True)
             ls_c = ls - ls.mean(dim=-1, keepdim=True)
             std_ratio = (lt_c.std() / ls_c.std().clamp_min(1e-6)).item()
             cov_scale = ((lt_c * ls_c).mean() / ls_c.pow(2).mean().clamp_min(1e-6)).item()
-            # Use OLS cov/var when positively correlated, bounded cleanly near std_ratio
             alpha = max(0.35 * std_ratio, min(1.5 * std_ratio, cov_scale if cov_scale > 0 else std_ratio))
             self.q_gain[h].fill_(alpha)
             scales.append(alpha)
@@ -219,16 +196,13 @@ class DGALayer(nn.Module):
     def _pin(self, k_raw: Tensor) -> Tensor:
         """Standardize ``k_raw`` ``[B, T, K, HD]`` in FP32 with gradients through batch stats during training."""
         kf = k_raw.float()
-        if not self.pin_enabled:
-            return kf - self.pin_mean
         if self.training:
             flat = kf.reshape(-1, kf.shape[-2], kf.shape[-1])
             bm = flat.mean(dim=0)
             bv = flat.var(dim=0, unbiased=False)
             with torch.no_grad():
-                m = self.pin_momentum
-                self.pin_mean.mul_(1.0 - m).add_(bm, alpha=m)
-                self.pin_var.mul_(1.0 - m).add_(bv, alpha=m)
+                self.pin_mean.mul_(1.0 - PIN_MOMENTUM).add_(bm, alpha=PIN_MOMENTUM)
+                self.pin_var.mul_(1.0 - PIN_MOMENTUM).add_(bv, alpha=PIN_MOMENTUM)
             return (kf - bm) * torch.rsqrt(bv + self.pin_eps)
         return (kf - self.pin_mean) * torch.rsqrt(self.pin_var + self.pin_eps)
 
@@ -238,7 +212,7 @@ class DGALayer(nn.Module):
         B, T, _ = x.shape
         xm = x.to(self.q_proj.dtype)
         q_raw = F.linear(xm, self.q_proj, self.q_bias).view(B, T, sp.q_heads, sp.head_dim)
-        q = (rms_normalize(q_raw, self.norm_eps) * self.q_gain).transpose(1, 2)  # [B, H, T, HD]
+        q = (rms_normalize(q_raw, self.norm_eps) * self.q_gain).transpose(1, 2)
 
         if self.frozen:
             pre_silu = F.linear(xm, self.k_proj, self.k_bias_frozen.to(xm.dtype)).view(B, T, sp.kv_heads, sp.head_dim).float()
@@ -249,17 +223,14 @@ class DGALayer(nn.Module):
             z = self._pin(k_raw)
             k = rms_normalize(F.silu(z - self.threshold), self.norm_eps).transpose(1, 2)
 
-        if return_z:
-            return q, k, z
-        return q, k
+        return (q, k, z) if return_z else (q, k)
 
-    def attn_logp(self, x: Tensor, mask: Tensor, *, return_all: bool = False, return_lse: bool = False):
+    def attn_logp(self, x: Tensor, mask: Tensor, *, return_all: bool = False):
         """Compute NoPE DGA log attention probabilities ``[B, H, T, T]`` in FP32 (zero-copy GQA matmul)."""
         sp = self.spec
         q, k, z = self.qk(x, return_z=True)
         B, H, T, HD = q.shape
         KV, G = sp.kv_heads, sp.gqa_groups
-        # Reshape q -> [B, KV, G, T, HD] and broadcast k -> [B, KV, 1, T, HD] without copying k
         qg = q.view(B, KV, G, T, HD)
         kg = k.unsqueeze(2)
         if self.q_proj.dtype in (torch.bfloat16, torch.float16) and q.device.type in ("cuda", "mps"):
@@ -267,32 +238,16 @@ class DGALayer(nn.Module):
         else:
             logits = torch.matmul(qg, kg.transpose(-1, -2))
         logits = logits.reshape(B, H, T, T) * sp.scaling
-        masked = logits.masked_fill(~mask, -1e9)
-        if return_lse:
-            lse = masked.logsumexp(dim=-1)
-            lp = masked - lse.unsqueeze(-1)
-            if return_all:
-                return lp, q, k, z, lse
-            return lp, lse
-        lp = masked.log_softmax(dim=-1)
-        if return_all:
-            return lp, q, k, z
-        return lp
+        lp = logits.masked_fill(~mask, -1e9).log_softmax(dim=-1)
+        return (lp, q, k, z) if return_all else lp
 
     @torch.no_grad()
     def freeze(self) -> DGALayer:
-        """Return a frozen copy with ``(pin_mean, pin_var, threshold)`` folded into ``(k_proj, k_bias_frozen)``.
-
-        Deployed inference then executes pure condition-``s`` attention:
-            ``k = rms_normalize(silu(F.linear(x, k_proj, k_bias_frozen)))``
-        with zero runtime pinning or basis overhead.
-        """
+        """Return a frozen copy with ``(pin_mean, pin_var, threshold)`` folded into ``(k_proj, k_bias_frozen)``."""
         sp = self.spec
         out = DGALayer(
             sp,
             threshold=self.threshold,
-            pin=self.pin_enabled,
-            pin_momentum=self.pin_momentum,
             pin_eps=self.pin_eps,
             norm_eps=self.norm_eps,
         ).to(self.q_proj.device)
@@ -307,20 +262,15 @@ class DGALayer(nn.Module):
             out.k_proj.copy_(self.k_proj.float())
             out.k_bias_frozen = self.k_bias_frozen.float().clone()
         else:
-            if self.pin_enabled:
-                inv_std = torch.rsqrt(self.pin_var + self.pin_eps)  # [KV, HD]
-            else:
-                inv_std = torch.ones_like(self.pin_var)
+            inv_std = torch.rsqrt(self.pin_var + self.pin_eps)
             wk = self.k_proj.float().view(sp.kv_heads, sp.head_dim, sp.d_model)
-            wk_f = (wk * inv_std[:, :, None]).reshape(sp.kv_heads * sp.head_dim, sp.d_model)
-            bk_f = (-self.pin_mean * inv_std - self.threshold).reshape(sp.kv_heads * sp.head_dim)
-            out.k_proj.copy_(wk_f)
-            out.k_bias_frozen = bk_f
+            out.k_proj.copy_((wk * inv_std[:, :, None]).reshape(sp.kv_heads * sp.head_dim, sp.d_model))
+            out.k_bias_frozen = (-self.pin_mean * inv_std - self.threshold).reshape(sp.kv_heads * sp.head_dim)
         out.frozen = True
         out.eval()
         return out
 
-    def export_state(self) -> dict[str, Tensor | float | bool | None]:
+    def export_state(self) -> dict[str, Tensor | float | None]:
         """Serialize both trainable and frozen weights for checkpointing."""
         f = self.freeze()
         return {
@@ -333,7 +283,6 @@ class DGALayer(nn.Module):
             "k_proj_frozen": f.k_proj.detach().float().cpu(),
             "k_bias_frozen": f.k_bias_frozen.detach().float().cpu(),
             "threshold": self.threshold,
-            "pin": self.pin_enabled,
             "pin_eps": self.pin_eps,
             "norm_eps": self.norm_eps,
         }
@@ -343,8 +292,7 @@ class DGALayer(nn.Module):
         layer = cls(
             spec,
             threshold=float(state["threshold"]),
-            pin=bool(state["pin"]),
-            pin_eps=float(state.get("pin_eps", 1e-5)),
+            pin_eps=float(state.get("pin_eps", PIN_EPS)),
             norm_eps=float(state.get("norm_eps", spec.q_norm_eps)),
         )
         with torch.no_grad():

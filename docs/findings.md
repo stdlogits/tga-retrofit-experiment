@@ -279,6 +279,37 @@ Under `flat` WSD, the extended stable phase stalls in the LR noise floor (`0.155
    - At **`b = +1.0` pushed to `32k` steps**, the same escape creeps in slowly: `fire_rate < 0.01` units jump 31× from **4 (0.1%) at 8k** to **124 (4.0%, 5.9% of work) at 32k**, driving `q_gain max` from `4.5 → 16.6` and `key PR` from `34 → 40` while shaving only `0.0037` off layer KL (`0.1008 → 0.0971`) with zero e2e KL gain (`0.0067 → 0.0066`).
    - At **`b = 0.0`** (`r3_b0_s4k`), **0 / 3,072 units escape**, `key PR` stays remarkably compact (`15.9–17.2`), ICA retention is much higher (`med cos(k, init) = 0.460` vs. `0.158` at 32k `b = +1.0`), and fidelity improves 2.5× (`0.0424` layer KL, `0.0027` e2e KL, `+0.0027` Δloss).
 
+### 4.6 Qualitative `b = 0.0` vs. `b = +1.0` comparison & `b = 0.0` hyperparameter ratification
+
+Direct side-by-side inspection of matched 4k × `B = 16` `rsqrt` twins (`r3_b0_s4k` vs. `r3_b+1_s4k`, `cards_olmicro-810m-base_r3_b0_s4k.md` vs. `cards_olmicro-810m-base_r3_b+1_s4k.md`) explains why `b = 0.0` is the natural operating point for pre-norm `SiLU`:
+
+| metric (matched 4k × `B = 16` `rsqrt`) | `b = 0.0` | `b = +1.0` |
+|---|---:|---:|
+| frozen layer KL / e2e KL (64 docs) / Δloss | **0.0424 / 0.0027 / +0.0027** | 0.1041 / 0.0068 / +0.0051 |
+| pass rate `frac(k > 0)` | 0.490 | 0.144 |
+| share of `‖k‖²` energy in positive pass lobe (`k > 0`) | **91.6%** | 38.9% *(61.1% in negative dip)* |
+| key PR (across channels per token) | **15.9–17.2** | 33–36 |
+| median channel kurtosis of post-SiLU `k` / pos-token PR frac | 3.5 / 10.9% | **10.1 / 3.3%** |
+| median `cos(k, init)` / `cos(q, init)` (all 3,072 units) | **0.460 / 0.552** | 0.276 / 0.461 |
+| top-20 work units retaining `cos(k, init) > 0.4` | **48.4%** | 21.4% |
+| median `cos(k, q)` (all 3,072 / top-20 work) | +0.496 / +0.367 | **+0.583 / +0.402** |
+| negative-lobe escaped units (`fire_rate < 0.01`) | **0 / 3,072** | 2 @ 4k → 124 @ 32k |
+
+By eye, `b = 0.0` produces crisp semantic and syntactic units across both top and mid-rank active channels (`L4 kv0 c87` cities/locations across all four lenses with `cos(k, q) = +0.73`, `L9 kv1 c97` urban/cities/suburb retaining `cos(k, init) = 0.69` where `b = +1.0` drifted to merge `hospitals`, `L9 kv1 c84` ecosystems/networks with `q_R = consisting · containing · comprised`, `L4 kv5 c18` fleets/armies/warfare, `L4 kv7 c52` opening-quote pronouns, `L4 kv0 c50` capitalized `"The"`, `L14 kv1 c21` `"the"`). `b = +1.0` buys a steeper spike-to-background step (`3.3%` vs. `10.9%` effective active tokens per channel), but puts 61% of `‖k‖²` into SiLU's negative dip and opens the negative-lobe escape.
+
+**Ratification check at `b = 0.0`** (`2k` steps × `B = 16` = 16.4M tokens, `ref = 2k`, `rsqrt`, 64-doc e2e):
+
+| run | change vs. `lr = 0.03`, unclipped | eval KL @ 1k | frozen layer KL | e2e KL (64 docs) | e2e Δloss | ‖ΔWq‖ / ‖ΔWk‖ |
+|---|---|---:|---:|---:|---:|---|
+| **`b0_lr3e2`** | **default (`lr = 0.03`, `clip = 0`, no penalties)** | 0.0701 | **0.0459** | **0.0029** | **+0.0026** | 0.821 / 0.885 |
+| `b0_lr3e2_clip1` | `grad_clip = 1.0` | 0.0699 | 0.0459 | 0.0029 | +0.0028 | 0.822 / 0.885 |
+| `b0_lr3e2_gwd1e2` | `gain_weight_decay = 1e-2` | 0.0701 | 0.0460 | 0.0029 | +0.0025 | 0.820 / 0.885 |
+| `b0_lr3e2_gm03` | `gain_lr_mult = 0.33` | 0.0704 | 0.0461 | 0.0029 | +0.0025 | 0.821 / 0.887 |
+| `b0_lr5e2` / `2e2` | `lr = 0.05` / `0.02` | 0.0878 / 0.0633 | 0.0464 / 0.0465 | 0.0029 / 0.0029 | +0.0028 / +0.0028 | — |
+| `b0_lr8e2` / `1e2` | `lr = 0.08` / `0.01` | 0.1188 / 0.0619 | 0.0480 / 0.0496 | 0.0030 / 0.0032 | +0.0029 / +0.0029 | — |
+
+The deeper `b = 0.0` basin shifts the optimal peak LR cleanly back to **`lr = 0.03`** (at `B = 16`), with no gradient clipping, no weight decay, no `z_loss`, and `gain_lr_mult = 1.0` sitting right at the optimum. **`b = 0.0` + `NorMuonH`/`NAdam` (`lr = 0.03`, `B = 16`, WSD+`rsqrt`) is ratified as the single authoritative recipe**, and obsolete flags/optimizers (`--schedule`, `--lr-shape`, `--grad-clip`, `--min-lr-ratio`, `--warmup-cap`, `--no-pin`, `--z-loss`, `--weight-decay`, `--key-space`, `AdamW`/`normuonh-free`) are removed from the codebase.
+
 ---
 
 ## 5. Synthesis and parked next steps

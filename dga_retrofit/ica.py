@@ -249,7 +249,6 @@ def make_control_basis(
 def fit_model_ica(
     cache: TeacherCache,
     *,
-    key_space: str = "post_norm",
     rank_tol: float = 1e-4,
     max_iter: int = 400,
     tol: float = 1e-4,
@@ -258,16 +257,8 @@ def fit_model_ica(
     overwrite: bool = False,
     log=print,
 ) -> Path:
-    """Stage 1: fit full-head ICA per ``(layer, kv_head)`` from ``TeacherCache``.
-
-    ``key_space``:
-    - ``post_norm`` (default): original pre-RoPE post-``k_norm`` keys (matches ``qk-basis``);
-    - ``pre_norm``: linear pre-``k_norm`` keys multiplied by ``k_gain``.
-    """
-    if key_space not in ("post_norm", "pre_norm"):
-        raise ValueError(f"key_space must be 'post_norm' or 'pre_norm', got {key_space!r}")
-
-    out_path = ica_path(cache.model_id, cache.seq_len, key_space=key_space)
+    """Stage 1: fit full-head post-``k_norm`` ICA per ``(layer, kv_head)`` from ``TeacherCache``."""
+    out_path = ica_path(cache.model_id, cache.seq_len)
     if out_path.exists() and not overwrite:
         log(f"ICA basis already present at {out_path}; pass --overwrite to refit")
         return out_path
@@ -276,21 +267,18 @@ def fit_model_ica(
     SUMMARY.mkdir(parents=True, exist_ok=True)
 
     device = torch.device(device_name) if device_name else default_device()
-    # CUDA runs native FP64; MPS accelerates FastICA matmuls in FP32 with FP64 CPU decorrelation
     ica_dev = device
-    apply_norms = key_space == "post_norm"
     even_idx = cache.calib_fit_indices
     odd_idx = cache.eval_indices
     skip = cache.skip
 
     t0 = time.time()
     log(
-        f"fitting Stage 1 ICA ({key_space}) on {cache.model_id}: "
+        f"fitting Stage 1 ICA on {cache.model_id}: "
         f"{len(cache.att_layers)} layers, {len(even_idx)} fit docs / {len(odd_idx)} held-out docs "
         f"(FastICA device: {ica_dev}) ..."
     )
 
-    # 1. Extract keys for all layers from cached x (takes < 1s on MPS/CUDA)
     keys_even: dict[tuple[int, int], Tensor] = {}
     keys_odd: dict[tuple[int, int], Tensor] = {}
     for l in cache.att_layers:
@@ -298,11 +286,8 @@ def fit_model_ica(
         ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=cache.dtype).to(device)
         xe = cache.load_x(l, even_idx, device=device)
         xo = cache.load_x(l, odd_idx, device=device)
-        _, ke = ta.qk(xe, apply_norms=apply_norms)  # [B, T, KV, HD] FP32
-        _, ko = ta.qk(xo, apply_norms=apply_norms)
-        if not apply_norms and ta.k_gain is not None:
-            ke = ke * ta.k_gain[None, None]
-            ko = ko * ta.k_gain[None, None]
+        _, ke = ta.qk(xe, apply_norms=True)
+        _, ko = ta.qk(xo, apply_norms=True)
         ke = ke[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
         ko = ko[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
         for g in range(sp.kv_heads):
@@ -311,12 +296,10 @@ def fit_model_ica(
 
     log(f"  extracted calibration keys in {time.time() - t0:.1f}s")
 
-    # 2. Fit ICA per (layer, kv_head) — parallel on CPU, sequential on CUDA (already GPU-saturated)
     def _fit_one(key: tuple[int, int]) -> tuple[tuple[int, int], dict]:
         Ke, Ko = keys_even[key], keys_odd[key]
         fit_e = fit_ica_subspace(Ke, seed=0, rank_tol=rank_tol, max_iter=max_iter, tol=tol, ica_device=ica_dev)
         fit_o = fit_ica_subspace(Ko, seed=1, rank_tol=rank_tol, max_iter=max_iter, tol=tol, ica_device=ica_dev)
-        # Held-out diagnostics on Ko
         mu = fit_e["mu"]
         Ko_c = Ko.double() - mu
         y_ica = Ko_c @ fit_e["W"].T
@@ -343,26 +326,24 @@ def fit_model_ica(
     tasks = [(l, g) for l in cache.att_layers for g in range(cache.specs[l].kv_heads)]
     results: dict[tuple[int, int], dict] = {}
     if ica_dev.type in ("cuda", "mps") or workers <= 1:
-        for key in tasks:
-            k, res = _fit_one(key)
+        iterator = (_fit_one(key) for key in tasks)
+    else:
+        pool = ThreadPoolExecutor(max_workers=min(workers, len(tasks)))
+        iterator = pool.map(_fit_one, tasks)
+    try:
+        for k, res in iterator:
             results[k] = res
             s = res["stats"]
             log(f"  L{k[0]} kv{k[1]}: rank={s['rank']} kurt {s['kurt_nat']:.2f}->{s['kurt_ica']:.2f} "
                 f"|skew| {s['skew_nat']:.2f}->{s['skew_ica']:.2f} split-half {s['split_half']:.2f} ({s['split_null']:.2f}) "
                 f"iters={s['n_iter']}")
-    else:
-        with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
-            for k, res in pool.map(_fit_one, tasks):
-                results[k] = res
-                s = res["stats"]
-                log(f"  L{k[0]} kv{k[1]}: rank={s['rank']} kurt {s['kurt_nat']:.2f}->{s['kurt_ica']:.2f} "
-                    f"|skew| {s['skew_nat']:.2f}->{s['skew_ica']:.2f} split-half {s['split_half']:.2f} ({s['split_null']:.2f}) "
-                    f"iters={s['n_iter']}")
+    finally:
+        if ica_dev.type not in ("cuda", "mps") and workers > 1:
+            pool.shutdown()
 
     payload = {
         "model_id": cache.model_id,
         "seq_len": cache.seq_len,
-        "key_space": key_space,
         "rank_tol": rank_tol,
         "att_layers": cache.att_layers,
         "bases": {k: v["fit"] for k, v in results.items()},
@@ -370,9 +351,8 @@ def fit_model_ica(
     }
     torch.save(payload, out_path)
 
-    # Write compact markdown summary
     md = [
-        f"# Stage 1 ICA basis: {cache.model_id} (`{key_space}`, full head_dim)",
+        f"# Stage 1 ICA basis: {cache.model_id} (full head_dim)",
         "",
         (f"Fitted on {len(even_idx)} even DCLM docs (T={cache.seq_len}, skip={skip}), evaluated on {len(odd_idx)} odd docs. "
         f"Wall time: {time.time() - t0:.1f}s."),
@@ -386,7 +366,7 @@ def fit_model_ica(
             f"| L{l} kv{g} | {s['rank']} | {s['kurt_nat']:.2f} -> {s['kurt_ica']:.2f} | {s['kurt_gt3']} | "
             f"{s['skew_nat']:.2f} -> {s['skew_ica']:.2f} | {s['split_half']:.2f} ({s['split_null']:.2f}) | {s['n_iter']} |"
         )
-    summary_path = SUMMARY / f"ica_{model_stem(cache.model_id)}_{key_space}.md"
+    summary_path = SUMMARY / f"ica_{model_stem(cache.model_id)}.md"
     summary_path.write_text("\n".join(md) + "\n")
     log(f"saved ICA basis to {out_path} and summary to {summary_path} ({time.time() - t0:.1f}s)")
     return out_path

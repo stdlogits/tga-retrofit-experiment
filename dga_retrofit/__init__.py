@@ -1,7 +1,7 @@
-"""dga-retrofit-experiment: retrofitting Doubly Gated Attention (NoPE + pre-norm key SiLU)
-into pretrained transformers via ICA rotation, local distillation, and lens interpretation.
-"""
+"""Pre-norm SiLU Doubly Gated Attention (DGA) retrofitting built on neuron-lens."""
 
-from .paths import CACHE, DATA, LOGS, ROOT, RUNS, SUMMARY
+from __future__ import annotations
 
-__all__ = ["CACHE", "DATA", "LOGS", "ROOT", "RUNS", "SUMMARY"]
+from .paths import CACHE, DATA, ROOT, RUNS, SUMMARY
+
+__all__ = ["CACHE", "DATA", "ROOT", "RUNS", "SUMMARY"]

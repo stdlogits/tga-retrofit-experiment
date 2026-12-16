@@ -324,55 +324,6 @@ class ModelAdapter:
         k_gain = _qk_norm_gain(getattr(mod, "k_norm", None), hkv, hd)
         return {"Wq": Wq, "Wk": Wk, "bq": bq, "bk": bk, "q_gain": q_gain, "k_gain": k_gain}
 
-    def teacher_qk_from_x(
-        self,
-        layer: int,
-        x: Tensor,
-        *,
-        apply_norms: bool = True,
-    ) -> tuple[Tensor, Tensor]:
-        """Compute original teacher ``(q, k)`` ``[B, T, H/KV, HD]`` in FP32 from layer input ``x`` (pre-RoPE)."""
-        mod = self.modules[layer]
-        sp = self.specs[layer]
-        B, T, _ = x.shape
-        hq, hkv, hd = sp.q_heads, sp.kv_heads, sp.head_dim
-        xm = x.to(dtype=_out_proj(mod).weight.dtype)
-        if sp.fused_qkv:
-            qkv = mod.query_key_value(xm).view(B, T, hq, 3, hd)
-            q, k = qkv[..., 0, :], qkv[..., 1, :]
-        else:
-            qp = mod.q_proj(xm)
-            if sp.gate_in_q:
-                q = qp.view(B, T, hq, 2 * hd)[..., :hd]
-            else:
-                q = qp.view(B, T, hq, hd)
-            k = mod.k_proj(xm).view(B, T, hkv, hd)
-        if apply_norms:
-            q = _apply_qk_norm(getattr(mod, "q_norm", None), q)
-            k = _apply_qk_norm(getattr(mod, "k_norm", None), k)
-        else:
-            q, k = q.float(), k.float()
-        return q, k
-
-    def teacher_attn_logp(
-        self,
-        layer: int,
-        x: Tensor,
-        cos: Tensor | None,
-        sin: Tensor | None,
-        mask: Tensor,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Compute exact teacher attention log-probs ``[B, H, T, T]`` (FP32) plus pre-RoPE normed ``(q, k)``."""
-        sp = self.specs[layer]
-        qh, kh = self.teacher_qk_from_x(layer, x, apply_norms=True)
-        qt = apply_rope(qh.transpose(1, 2), cos, sin)
-        kt = apply_rope(kh.transpose(1, 2), cos, sin)
-        if sp.gqa_groups > 1:
-            kt = kt.repeat_interleave(sp.gqa_groups, dim=1)
-        logits = torch.matmul(qt, kt.transpose(-1, -2)) * sp.scaling
-        lp = logits.masked_fill(~mask, -1e9).log_softmax(dim=-1)
-        return lp, qh, kh
-
     def _v_and_gate(self, layer: int, x: Tensor) -> tuple[Tensor, Tensor | None]:
         """Compute original frozen ``v`` ``[B, KV, T, HD]`` (with ``v_norm`` if any) and optional ``gate`` ``[B, T, H*HD]``."""
         mod = self.modules[layer]

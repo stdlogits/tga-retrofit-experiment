@@ -6,8 +6,7 @@ and writes:
 - ``meta.json``: model ID, layer specs, document split indices, sequence length, dtype;
 - ``docs.pt``: token IDs ``[N_total, T]`` (int32);
 - ``rope.pt``: shared ``position_embeddings`` ``(cos, sin)`` per layer (only ``[1, T, rd]``);
-- ``eval_logits.pt``: frozen teacher log-probabilities on the held-out eval split (optional, so
-  end-to-end eval never needs to rerun the teacher);
+- ``teacher_qk.pt``: extracted FP32 teacher ``Wq``/``Wk`` weights, biases, and Q/K norm gains;
 - ``x_L<layer>.bin``: raw memmapped ``[N_total, T, D]`` BF16/FP16/FP32 residual inputs entering each
   target attention layer.
 
@@ -127,15 +126,6 @@ class TeacherCache:
             else:
                 t = t.to(device)
         return t
-
-    def load_x_all_layers(
-        self,
-        indices: list[int] | slice,
-        device: torch.device,
-        layers: list[int] | None = None,
-    ) -> dict[int, Tensor]:
-        target = self.att_layers if layers is None else layers
-        return {l: self.load_x(l, indices, device=device) for l in target}
 
     def rope_on(self, layer: int, device: torch.device) -> tuple[Tensor | None, Tensor | None]:
         cos, sin = self.rope[layer]
