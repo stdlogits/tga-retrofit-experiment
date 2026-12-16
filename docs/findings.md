@@ -312,7 +312,38 @@ The deeper `b = 0.0` basin shifts the optimal peak LR cleanly back to **`lr = 0.
 
 ---
 
-## 5. Synthesis and parked next steps
+## 5. Ratified `b = 0.0` NoPE retrofit on a partial-RoPE model: Qwen3.5-2B
+
+*Applying the ratified recipe (`b = 0.0`, `NorMuonH` + `NAdam`, `lr = 0.03`, `B = 16`, WSD+`rsqrt` with `ref = 2k`, `4k` steps = 32.8M tokens) on a 4,096-doc BF16 cache of `Qwen/Qwen3.5-2B` (all 6 full-attention layers `L3, L7, L11, L15, L19, L23`, removing 64-dim partial RoPE → NoPE, 100% of 256 dims gated; `data/summary/distill_qwen3.5-2b_ica_b+0.0_s4000_ref2k.md`, `data/summary/cards_qwen3.5-2b_ica_b+0.0_s4000_ref2k.md`).*
+
+### Results (`64` held-out docs e2e, `16` per-layer)
+
+| run | recipe | init e2e KL (Δloss) | frozen e2e KL (Δloss) | gap closed | mean layer KL | pass rate | key PR |
+|---|---|---:|---:|---:|---:|---:|---:|
+| §1 post-norm baseline | `b=+1.0`, NoPE, Adam 1k (2M tok) | .254 (+.231) | .038 (+.034) | 85% | .15–.27 | .13–.15 | 9–20 |
+| §2 pre-norm SiLU (`b=+1.0`) | `b=+1.0`, NoPE, `NorMuonH` 1k (2M tok) | .261 (+.245) | .0321 (+.0255) | 90% | .1801 | .15 | 24–33 |
+| **§5 ratified `b = 0.0` (`4k` `rsqrt`)** | **`b=0.0`, NoPE, `NorMuonH` 4k (32.8M tok)** | **.1888 (+.1756)** | **.0077 (+.0042)** | **97.6%** | **.0567** | **.50–.54** | **27–34** |
+
+Per-layer frozen attention KL and per-head spread (`train 0.0552` vs. `eval 0.0567`, zero overfitting, `0 / 3,072` negative-lobe escapes, `90.3–92.7%` of `‖k‖²` in the positive pass lobe):
+
+| layer | init KL → final KL | per-head KL range (8 heads) | key PR / work PR | `q_gain` med / max | `cos(k, init)` / `cos(q, init)` |
+|---|---:|---|---:|---:|---:|
+| L3 | `0.8920 → 0.0971` | `0.045–0.153` | 27.0 / 49.4 | 1.42 / 6.97 | 0.40 / 0.51 |
+| L7 | `0.9037 → 0.1144` | `0.026–0.310` *(h5: `0.310`, h6: `0.213`)* | 28.4 / 46.9 | 1.55 / 5.78 | 0.42 / 0.56 |
+| L11 | `0.8820 → 0.0465` | `0.029–0.066` | 33.6 / 49.3 | 1.58 / 3.72 | 0.42 / 0.56 |
+| L15 | `0.9726 → 0.0332` | `0.020–0.043` | 30.5 / 43.4 | 1.65 / 4.31 | 0.45 / 0.58 |
+| L19 | `1.1555 → 0.0279` | `0.017–0.066` | 28.0 / 56.8 | 1.49 / 3.53 | 0.41 / 0.55 |
+| L23 | `0.8564 → 0.0209` | `0.009–0.038` | 27.3 / 56.4 | 1.33 / 6.03 | 0.35 / 0.42 |
+
+### Key observations
+
+- **Removing partial RoPE + adding `b = 0.0` key SiLU costs only `+0.0042` nats end-to-end (`0.0077` e2e KL)** — 6.1× lower Δloss than §2 (`+0.0255`) and 4.2× lower e2e KL (`0.0321`), with identical pinned vs. frozen e2e KL (`0.0077` / `0.0077`).
+- **The residual RoPE-removal cost is tightly localized to early layers — especially two heads in L7:** L11–L23 drop to **`0.0209–0.0465`** layer KL (matching or beating natively-NoPE Olmicro-810M's `0.037–0.047`!), whereas L3 (`0.0971`) and L7 (`0.1144`, where just two heads `h5 = 0.310` and `h6 = 0.213` carry over half the layer's KL) hold almost all of the remaining NoPE gap.
+- **Clean units, zero escapes, and preserved nullspace sink recruitment:** `0 / 3,072` units hit `fire_rate < 0.01`, `pos_energy_share` stays at `90–93%`, `q_gain` stays tame (`max ≤ 7.0`), ICA retention stays high (`med cos(k, init) = 0.405`, `cos(q, init) = 0.533`), nullspace channels still absorb heavy sink/structural roles (`L15 kv1 c251` takes `11.7%` of `kv1` work at `cos(k, init) = 0.00`), and mid-rank/featured units read cleanly across languages and contexts (`L3 kv1 c72` bilingual *phenomenon / 现象 / catastrophic / occurring*, `L7 kv1 c24` bilingual *immediate / 立刻 / 立即 / 马上*, `L15 kv0 c177` temporal *-era → recent / 近期*, `L23 kv0 c114` *aka / 简称*, `L3 kv0 c141` multi-token proper names, `L7 kv0 c116` acronym/entity retrieval).
+
+---
+
+## 6. Synthesis and parked next steps
 
 ### Cross-run comparison (`b = +1.0`, full head gated under NoPE)
 
