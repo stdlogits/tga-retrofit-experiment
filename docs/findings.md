@@ -205,4 +205,48 @@ Held-out mean layer KL trajectory across the WSD schedule (`160` warmup / `5840`
     `rank = 127`, `rate = 0.016`, `cos(k, init) = 0.02`) is recruited as a dedicated document-start sink (every top event
     attends to doc position 0 at 0.54–0.83 mass).
 
+---
+
+## 4. Synthesis and parked next steps
+
+### Cross-run comparison (`b = +1.0`, full head gated under NoPE)
+
+| run | model | RoPE removed? | training tokens | init e2e KL (Δloss) | frozen e2e KL (Δloss) | gap closed | mean layer KL | work PR |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| §1 post-norm baseline (Adam) | Qwen3.5-2B (6 attn) | yes (64/256) | 2.0M | .254 (+.231) | .038 (+.034) | 85% | .15–.27 | 29–42 / 256 |
+| §2 pre-norm SiLU (`NorMuonH`) | Qwen3.5-2B (6 attn) | yes (64/256) | 2.0M | .261 (+.245) | **.032 (+.026)** | **90%** | .180 | 35–44 / 256 |
+| §3 pre-norm SiLU (`NorMuonH`, 8k WSD) | Olmicro-810M (3 attn) | no (native NoPE) | 32.8M | .108 (+.104) | **.0075 (+.0065)** | **94%** | .108 | 20–23 / 128 |
+
+### What this establishes
+
+1. **Pre-norm key SiLU (condition `s`) can be retrofitted directly into pretrained weights** with zero inference-time
+   basis matrices or pinning ops: ICA absorbs cleanly into `(W_q, W_k)`, pinning closes the offset escape during
+   distillation, and `freeze()` folds running statistics and `b` into `(k_proj_frozen, k_bias_frozen)` without loss.
+2. **Separating pure key-gating cost from RoPE-removal cost:** adding a ~15%-pass pre-norm key SiLU to a natively NoPE
+   hybrid costs only **+0.0065 nats** end-to-end when adapted far (8k steps, 32.8M tokens); stripping partial RoPE at the
+   same time adds ~+0.02 nats at 1k steps (2M tokens).
+3. **The WSD `1 - sqrt(t)` cooldown matters substantially for local distillation:** held-out layer KL on Olmicro-810M
+   fell 28% relative (`0.1491 → 0.1079`) during cooldown alone after plateauing in the stable phase.
+4. **Live ICA concept units survive deep adaptation and nullspace dims absorb sink/positional roles:** even after
+   8,000 steps and `‖ΔW‖/‖W‖ > 1.0`, Olmicro's featured units retain strong cosine to their ICA start (`0.54–0.96` on
+   queries, `0.42–0.65` on keys) and read cleanly through both S- and R-lenses, while rank-deficient nullspace channels
+   are recruited for document-start sinks in both Qwen3.5-2B and Olmicro-810M.
+
+### Open questions (for when the thread is picked up)
+
+- **Blind legibility rating (`neuron-lens` §34 protocol):** blind-rate retrofitted DGA units against native-started
+  retrofits and unretrofitted ICA/rotated controls, and run a full query-neuron lens-coverage census over `reads.parquet`.
+- **Full-RoPE dense transformers:** test `Qwen/Qwen3-1.7B`/`8B`, `OLMo 3`, or `Gemma 4` where every layer is softmax
+  attention with full RoPE (`RD = head_dim`), measuring how far RoPE→NoPE + key SiLU scales when there are no DeltaNet
+  layers carrying recency.
+- **Optimizer vs. unit drift:** `NorMuonH` moved `W_q`/`W_k` further (`‖ΔW‖/‖W‖ ≈ 1.0–1.2`) than `AdamW` (`~0.24–0.5`);
+  directly compare `NorMuonH` vs. `AdamW` at matched long budgets on both final KL and unit legibility/alignment.
+- **Higher sparsity thresholds (`b = +2.0`, DeltaNet-like ~1–3% pass rates)** and **per-channel thresholds** vs. uniform
+  `b = +1.0`.
+- **Longer Qwen3.5-2B NoPE run** on a 4,096-doc cache with the `2% / 73% / 25% 1 - sqrt(t)` schedule to see how far
+  below `+0.026` nats the RoPE→NoPE gap drops.
+- **Comparison with from-scratch condition `s`:** measure pre-SiLU channel means, pass rates, work PR, and ICA-vs-native
+  alignment in a `pretrain-experiment` condition-`s` checkpoint.
+
+
 
