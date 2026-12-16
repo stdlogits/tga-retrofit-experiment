@@ -19,8 +19,10 @@ All runs gate 100% of every target attention head's channels under NoPE, evaluat
 | Qwen3.5-2B (6 full-attn, RoPE→NoPE) | §1 baseline: post-norm explicit `W`, `b=+1`, Adam 1k | .254 (+.231) | .038 (+.034) | 85% | .13–.15 | 29–42 / 256 | — |
 | Qwen3.5-2B (6 full-attn, RoPE→NoPE) | §2 pre-norm SiLU, `b=+1`, `NorMuonH` 1k (2M tok) | .261 (+.245) | .032 (+.026) | 90% | .15 | 35–44 / 256 | [cards](data/summary/cards_qwen3.5-2b_ica_b+1.0_pin_normuonh_s1000.md) |
 | **Qwen3.5-2B (ratified `b=0`, NoPE)** | **§5 pre-norm SiLU, `b=0.0`, `NorMuonH` 4k `rsqrt` (32.8M tok)** | .189 (+.176) | **.0077 (+.0042)** | **98%** | **.51** | **43–57 / 256** | [cards](data/summary/cards_qwen3.5-2b_ica_b+0.0_s4000_ref2k.md) |
+| Qwen3.5-2B (TGA `--q-gate`, `b=0`, NoPE) | §6 pre-norm Q+K SiLU, `b=0.0`, `lr=0.05`, 4k `rsqrt` | .355 (+.361) | .0136 (+.0101) | 97% | .51 | 33–38 / 256 | [cards](data/summary/cards_qwen3.5-2b_tga_b+0.0_s4000_ref2k.md) |
 | Olmicro-810M-base (3 full-attn, NoPE) | §3–4 pre-norm SiLU, `b=+1`, `NorMuonH` 32k `rsqrt` (262M tok) | .112 (+.110) | .0066 (+.0052) | 95% | .14 | 21–25 / 128 | [cards](data/summary/cards_olmicro-810m-base_r2_s32k_ref2k_lr5e2_rsqrt.md) |
 | **Olmicro-810M-base (ratified `b=0`)** | **§4 pre-norm SiLU, `b=0.0`, `NorMuonH` 4k `rsqrt` (32.8M tok)** | .095 (+.089) | **.0027 (+.0027)** | **97%** | **.49** | **20–26 / 128** | [cards](data/summary/cards_olmicro-810m-base_r3_b0_s4k.md) |
+| Olmicro-810M-base (TGA `--q-gate`, `b=0`) | §6 pre-norm Q+K SiLU, `b=0.0`, `lr=0.05`, 4k / 16k `rsqrt` | .058 (+.055) | .0079 / .0075 | 87% | .51 | 18–20 / 128 | [cards](data/summary/cards_olmicro-810m-base_tga_b+0.0_s4000_ref2k.md) |
 
 - **Freezing moves nothing:** folding `(pin_mean, pin_var, b)` into `(k_proj_frozen, k_bias_frozen)` preserves both
   local attention KL and end-to-end next-token KL to the fourth decimal place, yielding pure condition-`s` inference

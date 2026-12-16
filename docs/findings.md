@@ -343,46 +343,100 @@ Per-layer frozen attention KL and per-head spread (`train 0.0552` vs. `eval 0.05
 
 ---
 
-## 6. Synthesis and parked next steps
+## 6. Triply Gated Attention (condition `S`, `--q-gate`: Q+K pre-norm SiLU)
 
-### Cross-run comparison (`b = +1.0`, full head gated under NoPE)
+*Testing whether adding a second pre-norm SiLU gate to the query side (`q = HeadRMSNorm_q(F.silu(pin_q(W_q x) - b))`, `k = rms_normalize(F.silu(pin_k(W_k x) - b))`, matching `pretrain-experiment` condition `S`) makes the query side of retrofitted units as sparse and one-sided as the key side, with both `(q_pin_mean, q_pin_var, b)` and `(k_pin_mean, k_pin_var, b)` folded cleanly into frozen linear+bias layers at export.*
 
-| run | model | RoPE removed? | training tokens | init e2e KL (Δloss) | frozen e2e KL (Δloss) | gap closed | mean layer KL | work PR |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| §1 post-norm baseline (Adam) | Qwen3.5-2B (6 attn) | yes (64/256) | 2.0M | .254 (+.231) | .038 (+.034) | 85% | .15–.27 | 29–42 / 256 |
-| §2 pre-norm SiLU (`NorMuonH`) | Qwen3.5-2B (6 attn) | yes (64/256) | 2.0M | .261 (+.245) | **.032 (+.026)** | **90%** | .180 | 35–44 / 256 |
-| §3 pre-norm SiLU (`NorMuonH`, 8k WSD) | Olmicro-810M (3 attn) | no (native NoPE) | 32.8M | .108 (+.104) | **.0075 (+.0065)** | **94%** | .108 | 20–23 / 128 |
+### 6.1 Hyperparameter and threshold screen (`allenai/olmicro-810m-base`, `2k` × `B = 16`, `ref = 2k`, `rsqrt`, 64-doc e2e)
+
+| run | `b` | `lr` | init layer KL | eval KL @ 1k | frozen layer KL | e2e KL (64 docs) | e2e Δloss | `neg_qg` | `max \|q_gain\|` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tga_b-1_lr3e2` | −1.0 | 0.03 | 1.028 | 0.0607 | **0.0408** | **0.0029** | **+0.0028** | 2.6% | 15.49 |
+| **`tga_b0_lr5e2`** | **0.0** | **0.05** | 0.978 | 0.1613 | **0.1054** | **0.0082** | **+0.0078** | 4.0% | 13.19 |
+| `tga_b0_lr3e2` | 0.0 | 0.03 | 0.978 | 0.1566 | 0.1073 | 0.0085 | +0.0083 | 2.7% | 12.73 |
+| `tga_b0_lr8e2` | 0.0 | 0.08 | 0.978 | 0.1948 | 0.1079 | 0.0083 | +0.0081 | 5.7% | 13.52 |
+| `tga_b0_lr2e2` | 0.0 | 0.02 | 0.978 | 0.1573 | 0.1110 | 0.0087 | +0.0085 | 2.1% | 12.03 |
+| `tga_b0_lr1e2` | 0.0 | 0.01 | 0.978 | 0.1665 | 0.1228 | 0.0097 | +0.0090 | 1.4% | 10.33 |
+| `tga_b+1_lr3e2` | +1.0 | 0.03 | 1.476 | — | 0.2683 | 0.0202 | +0.0190 | 2.2% | 15.93 |
+
+Adding the query SiLU roughly doubles the `b = 0.0` layer KL basin depth (`0.0459 → 0.1054` at `2k` steps, matching DGA `b = +1.0`'s `~0.112` depth) and shifts optimal peak LR from `0.03` (DGA `b = 0.0`) up to **`lr = 0.05`** (matching DGA `b = +1.0`). Relaxing TGA to `b = -1.0` (`0.0408` layer KL, `0.0029` e2e KL) matches DGA `b = 0.0` fidelity, whereas pushing TGA to `b = +1.0` degrades sharply (`0.2683 / 0.0202`).
+
+### 6.2 Main `b = 0.0` TGA vs. DGA comparison (`lr = 0.05` for TGA, `lr = 0.03` for DGA, `B = 16`, `ref = 2k`, `rsqrt`, 64-doc e2e)
+
+| model | cond (`steps`) | init e2e KL (Δloss) | frozen layer KL | frozen e2e KL (Δloss) | `q_pos_E` | `q_PR` | `q_kurt` | `cos(k, q)` (`>0.3`) | `cos(k,0)` / `cos(q,0)` | `neg_qg` | `max \|qg\|` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Olmicro-810M | DGA `s` (`4k`) | .095 (+.089) | **0.0424** | **0.0027 (+0.0027)** | 68.4% | 18.3 | 0.21 | +0.496 (75.2%) | **0.460 / 0.552** | 0.2% | 4.64 |
+| Olmicro-810M | TGA `S` (`4k`) | .058 (+.055) | 0.0977 | 0.0079 (+0.0070) | **93.3%** | **9.8** | **2.09** | **+0.525** (73.8%) | 0.278 / 0.425 | **4.3%** | **15.47** |
+| Olmicro-810M | TGA `S` (`16k`) | .058 (+.055) | 0.0923 | 0.0075 (+0.0069) | — | — | — | — | — | — | — |
+| Qwen3.5-2B | DGA `s` (`4k`) | .189 (+.176) | **0.0567** | **0.0077 (+0.0042)** | 54.3% | 38.4 | 0.29 | +0.274 (47.0%) | **0.405 / 0.533** | 0.2% | 6.97 |
+| Qwen3.5-2B | TGA `S` (`4k`) | .355 (+.361) | 0.0882 | 0.0136 (+0.0101) | **93.3%** | **15.1** | **2.36** | **+0.346** (55.0%) | 0.203 / 0.357 | **4.9%** | **17.03** |
+
+Per-layer frozen TGA `4k` attention KL (pinned = frozen to 4 decimals everywhere, `0 / 3,072` dead `fire_rate < 0.01` escapes on both `k` and `q`):
+- **Olmicro-810M (`4k` → `16k`):** L4 `0.1039 → 0.0992`, L9 `0.1062 → 0.1004`, L14 `0.0829 → 0.0774`; `key PR = 18.0–18.9` (`19.0–20.0` at `16k`), `work PR = 18.4–20.1 / 128` (`19.4–20.8` at `16k`).
+- **Qwen3.5-2B (`4k`, 97.2% gap closed):** L3 `0.1253`, L7 `0.1415`, L11 `0.0871`, L15 `0.0743`, L19 `0.0580`, L23 `0.0429`; `key PR = 31.2–37.3`, `work PR = 33.1–38.2 / 256` (down from DGA's `43.4–56.8`).
+
+### 6.3 Key qualitative finding: crisp sparse queries in the bulk, high-`|q_gain|` linearization takeover in the top work ranks
+
+Direct inspection of `cards_olmicro-810m-base_tga_b+0.0_s4000_ref2k.md` and `cards_qwen3.5-2b_tga_b+0.0_s4000_ref2k.md` reveals a sharp two-regime split between the normal-gain bulk (`0 < q_gain ≤ 4`) and a small high-gain tail (`|q_gain| > 4`):
+
+1. **In the normal-gain bulk (`~93–94%` of units), TGA succeeds in making queries genuinely one-sided and sparse:**
+   - Positive-lobe query energy rises from `68.4%` (Olmicro) / `54.3%` (Qwen3.5-2B) under DGA to **`93.3%`** on both models; query PR drops by more than half (`18.3 → 9.8` on Olmicro, `38.4 → 15.1` on Qwen3.5-2B); query excess kurtosis jumps 8–10× (`~0.25 → 2.1–2.4`).
+   - Normal-gain units maintain strong `cos(k, q)` (`+0.560` Olmicro, `+0.383` Qwen3.5-2B) and yield readable asymmetric and symmetric query–key pairs on Olmicro: e.g., `L4 kv1 c18` (`qg = +1.41`, determiner queries *amongst · The · their · the · a* attending to noun/adjective keys *gigantic · superstar · hefty · princess*), `L4 kv6 c45` (`qg = +1.12`, closing-punctuation newlines `');\n\n · ");\n\n` attending to paragraph breaks), `L4 kv1 c0` (`cos(k, q) = +0.64`, *readers · Blog · SEO*), `L9 kv0 c39` (`cos(k, q) = +0.58`, *monitoring · administrators*), and `L14 kv3 c35` (`cos(k, q) = +0.73`, *infrastructure · underground · tunnels · walls*).
+2. **However, a small high-`|q_gain|` / negative-`q_gain` tail (`5.8%` on Olmicro, `6.9%` on Qwen3.5-2B) takes over the top work ranks (`62.5%` of top-10 work units per KV head on Olmicro, `93.3%` on Qwen3.5-2B; `22.8%` / `21.3%` of total attention work):**
+   - On these `|q_gain| > 4` units (often flipping `q_gain < 0`, up to `−11.08` and `|q_gain| = 15.5–17.0`), `cos(k, q)` collapses to **`+0.048` (Olmicro) / `+0.016` (Qwen3.5-2B)**, query firing rate pushes up to `0.58–0.73`, and `top +q` flattens to `+1.5..+2.4` instead of sharp spikes.
+   - Mechanistically, because TGA removes the linear negative query half-space that the pretrained linear-query teacher used for broad/repulsive/sink-like attention, distillation recovers linear/repulsive query terms by pushing `q` into a right-skewed flat positive plateau and amplifying `|q_gain|` to `7–17` (often negative).
+   - By eye, this degrades the top-work cards (e.g., Olmicro `L4 kv0 c126`/`c127` with `qg = +9.75 / +9.11` and `cos(k, init) = +0.14 / -0.06`; Qwen3.5-2B `L3 kv0 c47` `qg = +8.30`, `L15 kv0 c114` `qg = -8.19`, `L19 kv0 c77` `qg = -11.08`, where `S`-lens reads fill with boilerplate/outlier tokens even when `q_R` retains coarse syntactic structure such as determiners on `L15 kv0 c220` / `L19 kv1 c13` or prepositions on `L23 kv1 c125`).
+3. **Retrofit verdict:** For retrofitting a pretrained bipolar-query teacher, **DGA (condition `s`, key-only `b = 0.0`, `lr = 0.03`) remains the authoritative default** — roughly half the KL, ~2× better ICA retention, and no high-`|q_gain|` takeover of top-work units. `--q-gate` stays available as an opt-in condition-`S` mode; testing whether `q_gain > 0` constraints, gain regularization, or `b = -1.0` suppress the top-rank linearization escape (and contrasting retrofitted `S` against from-scratch `pretrain-experiment` condition `S`, where the model never has to mimic a linear-query teacher) is an open follow-up.
+
+---
+
+## 7. Synthesis and parked next steps
+
+### Cross-run comparison (full head gated under NoPE)
+
+| run | model | condition & `b` | RoPE removed? | training tokens | init e2e KL (Δloss) | frozen e2e KL (Δloss) | gap closed | mean layer KL | work PR |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| §1 post-norm baseline (Adam) | Qwen3.5-2B (6 attn) | `s`, `b=+1.0` | yes (64/256) | 2.0M | .254 (+.231) | .038 (+.034) | 85% | .15–.27 | 29–42 / 256 |
+| §2 pre-norm SiLU (`NorMuonH`) | Qwen3.5-2B (6 attn) | `s`, `b=+1.0` | yes (64/256) | 2.0M | .261 (+.245) | .032 (+.026) | 90% | .180 | 35–44 / 256 |
+| **§5 ratified DGA (`NorMuonH` `rsqrt`)** | **Qwen3.5-2B (6 attn)** | **`s`, `b=0.0`** | **yes (64/256)** | **32.8M** | .189 (+.176) | **.0077 (+.0042)** | **97.6%** | **.0567** | 43–57 / 256 |
+| §6 TGA (`--q-gate`, `NorMuonH` `rsqrt`) | Qwen3.5-2B (6 attn) | `S`, `b=0.0` | yes (64/256) | 32.8M | .355 (+.361) | .0136 (+.0101) | 97.2% | .0882 | 33–38 / 256 |
+| §3–4 DGA (`NorMuonH` `rsqrt`, 32k) | Olmicro-810M (3 attn) | `s`, `b=+1.0` | no (native NoPE) | 262.1M | .112 (+.110) | .0066 (+.0052) | 95.3% | .0971 | 21–25 / 128 |
+| **§4 ratified DGA (`NorMuonH` `rsqrt`)** | **Olmicro-810M (3 attn)** | **`s`, `b=0.0`** | **no (native NoPE)** | **32.8M** | .095 (+.089) | **.0027 (+.0027)** | **97.0%** | **.0424** | 20–26 / 128 |
+| §6 TGA (`--q-gate`, `NorMuonH` `rsqrt`) | Olmicro-810M (3 attn) | `S`, `b=0.0` | no (native NoPE) | 32.8M | .058 (+.055) | .0079 (+.0070) | 87.3% | .0977 | 18–20 / 128 |
 
 ### What this establishes
 
-1. **Pre-norm key SiLU (condition `s`) can be retrofitted directly into pretrained weights** with zero inference-time
+1. **Pre-norm key SiLU (condition `s`, `b = 0.0`) can be retrofitted directly into pretrained weights** with zero inference-time
    basis matrices or pinning ops: ICA absorbs cleanly into `(W_q, W_k)`, pinning closes the offset escape during
    distillation, and `freeze()` folds running statistics and `b` into `(k_proj_frozen, k_bias_frozen)` without loss.
-2. **Separating pure key-gating cost from RoPE-removal cost:** adding a ~15%-pass pre-norm key SiLU to a natively NoPE
-   hybrid costs only **+0.0065 nats** end-to-end when adapted far (8k steps, 32.8M tokens); stripping partial RoPE at the
-   same time adds ~+0.02 nats at 1k steps (2M tokens).
-3. **The WSD `1 - sqrt(t)` cooldown matters substantially for local distillation:** held-out layer KL on Olmicro-810M
-   fell 28% relative (`0.1491 → 0.1079`) during cooldown alone after plateauing in the stable phase.
-4. **Live ICA concept units survive deep adaptation and nullspace dims absorb sink/positional roles:** even after
-   8,000 steps and `‖ΔW‖/‖W‖ > 1.0`, Olmicro's featured units retain strong cosine to their ICA start (`0.54–0.96` on
-   queries, `0.42–0.65` on keys) and read cleanly through both S- and R-lenses, while rank-deficient nullspace channels
-   are recruited for document-start sinks in both Qwen3.5-2B and Olmicro-810M.
+2. **Low end-to-end cost on both natively NoPE and partial-RoPE hybrids:** at ratified `b = 0.0` (`4k` × `B = 16` `rsqrt`,
+   32.8M tokens), retrofitting costs only **+0.0027 nats** (`0.0027` e2e KL) on Olmicro-810M and **+0.0042 nats**
+   (`0.0077` e2e KL, 97.6% gap closed) on partial-RoPE Qwen3.5-2B, with zero negative-lobe escapes.
+3. **Both threshold choice (`b = 0.0`) and WSD+`rsqrt` decay matter:** high `b` (`+1.0` at 32k, `+2.0` immediately)
+   triggers a pin-proof SiLU negative-lobe escape, whereas `b = 0.0` keeps >90% of key energy in the pass lobe with
+   `0 / 3,072` escapes; `1/sqrt(t)` extended-stable decay plus 25% `1 - sqrt(u)` cooldown drives clean convergence
+   without stalling in the stable-phase noise floor.
+4. **Adding a query SiLU (TGA, condition `S`) splits retrofitted units into two regimes:** ~93–94% of units gain clean
+   one-sided sparse queries (`q_pos_E = 93.3%`, `q_PR` halved), but a 6–7% high-`|q_gain|` / negative-`q_gain` tail
+   recovers linear/repulsive query terms and dominates top work ranks (`62.5%` Olmicro / `93.3%` Qwen3.5-2B of top-10),
+   doubling KL relative to key-only DGA.
+5. **Live ICA concept units survive deep adaptation and nullspace dims absorb sink/positional roles:** featured units
+   retain strong cosine to their ICA start and read cleanly through both S- and R-lenses, while rank-deficient nullspace
+   channels are recruited for document-start sinks in both Qwen3.5-2B and Olmicro-810M.
 
 ### Open questions (for when the thread is picked up)
 
-- **Blind legibility rating (`neuron-lens` §34 protocol):** blind-rate retrofitted DGA units against native-started
-  retrofits and unretrofitted ICA/rotated controls, and run a full query-neuron lens-coverage census over `reads.parquet`.
+- **TGA top-rank cleanup (`q_gain > 0` / gain regularization / `b = -1.0`):** test whether constraining `q_gain` or
+  relaxing the query gate to `b = -1.0` eliminates the high-`|q_gain|` top-work takeover while keeping sparse queries,
+  and compare against from-scratch `pretrain-experiment` condition `S`.
+- **Blind legibility rating (`neuron-lens` §34 protocol):** blind-rate retrofitted DGA (`s`) and TGA (`S`) units against
+  native-started retrofits and unretrofitted ICA/rotated controls, and run a full query-neuron lens-coverage census over
+  `reads.parquet`.
 - **Full-RoPE dense transformers:** test `Qwen/Qwen3-1.7B`/`8B`, `OLMo 3`, or `Gemma 4` where every layer is softmax
   attention with full RoPE (`RD = head_dim`), measuring how far RoPE→NoPE + key SiLU scales when there are no DeltaNet
   layers carrying recency.
-- **Optimizer vs. unit drift:** `NorMuonH` moved `W_q`/`W_k` further (`‖ΔW‖/‖W‖ ≈ 1.0–1.2`) than `AdamW` (`~0.24–0.5`);
-  directly compare `NorMuonH` vs. `AdamW` at matched long budgets on both final KL and unit legibility/alignment.
-- **Higher sparsity thresholds (`b = +2.0`, DeltaNet-like ~1–3% pass rates)** and **per-channel thresholds** vs. uniform
-  `b = +1.0`.
-- **Longer Qwen3.5-2B NoPE run** on a 4,096-doc cache with the `2% / 73% / 25% 1 - sqrt(t)` schedule to see how far
-  below `+0.026` nats the RoPE→NoPE gap drops.
-- **Comparison with from-scratch condition `s`:** measure pre-SiLU channel means, pass rates, work PR, and ICA-vs-native
-  alignment in a `pretrain-experiment` condition-`s` checkpoint.
+- **Comparison with from-scratch condition `s` and `S`:** measure pre-SiLU channel means, pass rates, work PR, `q_gain`
+  distributions, and ICA-vs-native alignment in `pretrain-experiment` checkpoints.
 
 
 
