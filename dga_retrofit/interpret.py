@@ -277,9 +277,13 @@ def read_units_through_lenses(
         Wk_tr = _scale_input_rows(st["k_proj"].to(device), g1, model_id)
         Wk_in = _scale_input_rows(ckpt["init_k_proj"][l].to(device), g1, model_id)
 
-        # Query: q_gain * q_proj (preserves learned per-channel sign & weighting)
-        qg_tr = st["q_gain"].to(device).reshape(-1, 1)
-        Wq_tr = _scale_input_rows(st["q_proj"].to(device) * qg_tr, g1, model_id)
+        # Query: under TGA (q_gate=True), the gate fires on the positive side of q_proj directly
+        # (q_gain sets attractive/repulsive sign after SiLU); under DGA, q is linear so q_gain * q_proj.
+        if st.get("q_gate", False):
+            Wq_tr = _scale_input_rows(st["q_proj"].to(device), g1, model_id)
+        else:
+            qg_tr = st["q_gain"].to(device).reshape(-1, 1)
+            Wq_tr = _scale_input_rows(st["q_proj"].to(device) * qg_tr, g1, model_id)
         Wq_in = _scale_input_rows(ckpt["init_q_proj"][l].to(device), g1, model_id)
 
         has_prev = l > 0

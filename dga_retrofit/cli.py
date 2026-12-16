@@ -58,6 +58,7 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--name", default=None, help="Run name (default: derived from basis/threshold/steps)")
     p.add_argument("--basis", choices=BASIS_CHOICES, default="ica")
     p.add_argument("--threshold", "-b", type=float, default=DEFAULT_THRESHOLD, help="Pre-SiLU threshold b in sigma units (default: 0.0)")
+    p.add_argument("--q-gate", action="store_true", help="Triply gated attention (condition S): pre-norm SiLU on queries too")
     p.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     p.add_argument("--ref-steps", type=int, default=None, help="Fixed reference horizon for 2%% warmup & 75%% 1/sqrt(t) decay (default: --steps)")
     p.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
@@ -175,6 +176,7 @@ def main(argv: list[str] | None = None) -> None:
             run_name=args.name,
             basis=args.basis,
             threshold=args.threshold,
+            q_gate=args.q_gate,
             steps=args.steps,
             ref_steps=args.ref_steps,
             batch_size=args.batch_size,
@@ -226,6 +228,7 @@ def main(argv: list[str] | None = None) -> None:
             run_name=args.name,
             basis=args.basis,
             threshold=args.threshold,
+            q_gate=args.q_gate,
             steps=args.steps,
             ref_steps=args.ref_steps,
             batch_size=args.batch_size,

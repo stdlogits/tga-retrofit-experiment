@@ -231,6 +231,7 @@ def distill(
     run_name: str | None = None,
     basis: str = "ica",
     threshold: float = DEFAULT_THRESHOLD,
+    q_gate: bool = False,
     steps: int = DEFAULT_STEPS,
     ref_steps: int | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
@@ -245,19 +246,21 @@ def distill(
     seed: int = 0,
     log=print,
 ) -> Path:
-    """Stages 2 + 3: absorb ICA into NoPE pre-norm SiLU DGA layers and locally distill."""
+    """Stages 2 + 3: absorb ICA into NoPE pre-norm SiLU DGA/TGA layers and locally distill."""
     device = torch.device(device_name) if device_name else default_device()
     compute_dtype = parse_dtype(dtype_name, device)
     effective_ref = steps if ref_steps is None else ref_steps
     warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=effective_ref)
-    name = run_name or f"{basis}_b{threshold:+.1f}_s{steps}"
+    gate_tag = "tga_" if q_gate else ""
+    name = run_name or f"{gate_tag}{basis}_b{threshold:+.1f}_s{steps}"
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
     SUMMARY.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
+    arch_tag = "TGA (Q+K SiLU, S)" if q_gate else "DGA (K SiLU, s)"
     log(
-        f"=== Stage 2+3 Distill: {cache.model_id} | run={name} | basis={basis} b={threshold:+.1f} "
+        f"=== Stage 2+3 Distill [{arch_tag}]: {cache.model_id} | run={name} | basis={basis} b={threshold:+.1f} "
         f"lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
         f"B={batch_size} dtype={compute_dtype} dev={device} ==="
     )
@@ -276,7 +279,7 @@ def distill(
         ropes[l] = cache.rope_on(l, device)
         ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=compute_dtype).to(device)
         st = DGALayer.from_teacher_and_basis(
-            sp, cache.teacher_weights[l], bases[l], threshold=threshold
+            sp, cache.teacher_weights[l], bases[l], threshold=threshold, q_gate=q_gate
         ).to(device)
         x_cal = cache.load_x(l, calib_batch, device=device)
         cal_info = st.calibrate_init(ta, x_cal, ropes[l][0], ropes[l][1], masks[l], cache.skip)
@@ -421,6 +424,7 @@ def distill(
         "att_layers": cache.att_layers,
         "basis": basis,
         "threshold": threshold,
+        "q_gate": q_gate,
         "steps": steps,
         "ref_steps": effective_ref,
         "warmup_steps": warmup_steps,
@@ -470,10 +474,17 @@ def distill(
 
 def _format_distill_report(m: dict, att_layers: list[int]) -> str:
     cfg = m["config"]
+    q_gate = cfg.get("q_gate", False)
+    arch_desc = (
+        "NoPE + pre-norm Q+K SiLU (triply gated, condition `S`)"
+        if q_gate
+        else "NoPE + pre-norm key SiLU (doubly gated, condition `s`)"
+    )
+    title_prefix = "TGA" if q_gate else "DGA"
     lines = [
-        f"# DGA Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
+        f"# {title_prefix} Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
         "",
-        (f"Architecture: NoPE + pre-norm key SiLU (condition `s`), ICA absorbed into `W_q`/`W_k`. "
+        (f"Architecture: {arch_desc}, ICA absorbed into `W_q`/`W_k`. "
         f"Basis `{cfg['basis']}`, `b = {cfg['threshold']:+.1f}`, `NorMuonH` + `NAdam` (`lr={cfg['lr']:g}`, "
         f"WSD+rsqrt `ref={cfg['ref_steps']}`, `flat={cfg['flat_step']}`), "
         f"`{cfg['steps']}` local steps × batch `{cfg['batch_size']}` ({m['train_secs']:.1f}s, {m['ms_per_step']:.1f} ms/step)."),
