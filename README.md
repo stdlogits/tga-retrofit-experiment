@@ -51,10 +51,13 @@ dga-retrofit distill   --model Qwen/Qwen3.5-2B --basis ica -b 1.0 --optimizer no
 dga-retrofit interpret --model Qwen/Qwen3.5-2B --name ica_b+1.0_pin_normuonh_s1000
 ```
 
-On `Qwen/Qwen3.5-2B` (6 full-attention layers, all 256 dims gated, NoPE, `b = +1.0`), a 1000-step frozen pre-norm SiLU
-retrofit reaches **KL 0.0321 (Δloss +0.0255 nats)** vs. 0.2611 (+0.2451) untrained — improving on the exploratory
-post-norm NoPE baseline (+0.034 nats) with zero runtime basis overhead — in ~2 minutes of local distillation on Apple
-silicon (32.6s ICA, 115.4s distillation, 25.1s Stage 4 activations + all 3,072 unit S/R-lens reads).
+On `Qwen/Qwen3.5-2B` (6 full-attention layers, all 256 dims gated, RoPE → NoPE, `b = +1.0`), a 1000-step frozen
+pre-norm SiLU retrofit reaches **KL 0.0321 (Δloss +0.0255 nats)** vs. 0.2611 (+0.2451) untrained — improving on the
+exploratory post-norm NoPE baseline (+0.034 nats) with zero runtime basis overhead — in ~2 minutes of local distillation
+on Apple silicon. On `allenai/olmicro-810m-base` (3 natively NoPE gated attention layers, 4,096 unique training docs,
+8,000 steps × batch 8 = 32.8M tokens under the 2% / 73% / 25% $1-\sqrt{t}$ WSD schedule), the frozen pre-norm SiLU
+retrofit closes **93.8%** of the untrained gap to **KL 0.0075 (Δloss +0.0065 nats)** with crisp S/R-lens and
+in-context query neurons.
 
 Compare learned units between two runs:
 

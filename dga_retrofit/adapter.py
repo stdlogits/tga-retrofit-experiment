@@ -253,7 +253,9 @@ class ModelAdapter:
                 prf = rope_params.get("partial_rotary_factor", getattr(self.cfg, "partial_rotary_factor", 1.0))
             else:
                 prf = getattr(self.cfg, "partial_rotary_factor", 1.0)
-            rotary_dim = 0 if getattr(self.cfg, "no_rope_layers", None) and self.cfg.no_rope_layers[idx] else round(hd * prf)
+            has_rotary = getattr(self.stack, "rotary_emb", None) is not None
+            no_rope = bool(getattr(self.cfg, "no_rope_layers", None) and self.cfg.no_rope_layers[idx])
+            rotary_dim = 0 if (not has_rotary or no_rope) else round(hd * prf)
             # Sliding window only when layer is sliding
             sw = getattr(mod, "sliding_window", None)
             if lay.kind != "sliding_attention":

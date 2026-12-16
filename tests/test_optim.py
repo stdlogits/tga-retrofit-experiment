@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from dga_retrofit.optim import NAdam, NorMuonH, lr_multiplier
+from dga_retrofit.optim import NAdam, NorMuonH, lr_multiplier, resolve_wsd_spans
 
 
 def test_normuonh_hyperball_preserves_radius_and_syncs_bf16():
@@ -52,8 +52,19 @@ def test_nadam_converges_on_quadratic():
 
 
 def test_lr_schedule_shapes():
-    assert abs(lr_multiplier(0, 100, warmup=10, schedule="wsd") - 0.1) < 1e-6
-    assert abs(lr_multiplier(9, 100, warmup=10, schedule="wsd") - 1.0) < 1e-6
-    assert abs(lr_multiplier(50, 100, warmup=10, schedule="wsd", decay_frac=0.25) - 1.0) < 1e-6
-    assert abs(lr_multiplier(99, 100, warmup=10, schedule="wsd", decay_frac=0.25, min_ratio=0.1) - 0.1) < 1e-6
+    # 2% warmup, 73% stable, 25% cooldown (uncapped at 1000 steps)
+    assert resolve_wsd_spans(1000) == (20, 730, 250)
+    # Warmup capped at 200 for long runs (200 / 14800 / 5000)
+    assert resolve_wsd_spans(20000, warmup_frac=0.02, warmup_cap=200, decay_frac=0.25) == (200, 14800, 5000)
+
+    # Warmup rises linearly to 1.0
+    assert abs(lr_multiplier(0, 1000, schedule="wsd") - 1 / 20) < 1e-6
+    assert abs(lr_multiplier(19, 1000, schedule="wsd") - 1.0) < 1e-6
+    # Stable holds 1.0 through step 749 (1-indexed 750)
+    assert abs(lr_multiplier(500, 1000, schedule="wsd") - 1.0) < 1e-6
+    assert abs(lr_multiplier(749, 1000, schedule="wsd") - 1.0) < 1e-6
+    # 1 - sqrt(t) decay over the last 250 steps: at midpoint (t=0.5) = 1 - sqrt(0.5), at end (t=1.0) = 0.0
+    assert abs(lr_multiplier(749 + 125, 1000, schedule="wsd") - (1.0 - 0.5 ** 0.5)) < 1e-6
+    assert abs(lr_multiplier(999, 1000, schedule="wsd") - 0.0) < 1e-6
+    # Cosine option respects min_ratio
     assert abs(lr_multiplier(99, 100, warmup=10, schedule="cosine", min_ratio=0.1) - 0.1) < 1e-6

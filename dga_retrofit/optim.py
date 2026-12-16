@@ -423,27 +423,70 @@ def build_optimizers(
     raise ValueError(f"Unknown optimizer {name!r}; expected 'normuonh', 'normuonh-free', or 'adamw'")
 
 
+def resolve_wsd_spans(
+    total_steps: int,
+    *,
+    warmup: int | None = None,
+    warmup_frac: float = 0.02,
+    warmup_cap: int = 200,
+    decay_frac: float = 0.25,
+) -> tuple[int, int, int]:
+    """Return ``(warmup_steps, stable_steps, decay_steps)`` summing to ``total_steps``.
+
+    Defaults match pretrain-experiment's WSD proportions: 2% warmup (capped at ``warmup_cap``),
+    73% stable (or more when warmup is capped), and 25% cooldown.
+    """
+    if total_steps < 1:
+        raise ValueError(f"total_steps must be positive, got {total_steps}")
+    decay_steps = max(1, round(total_steps * decay_frac)) if decay_frac > 0 else 0
+    if warmup is not None:
+        warmup_steps = max(0, warmup)
+    else:
+        warmup_steps = min(warmup_cap, max(1, round(total_steps * warmup_frac))) if warmup_frac > 0 else 0
+    if warmup_steps + decay_steps > total_steps:
+        warmup_steps = max(0, total_steps - decay_steps)
+    stable_steps = total_steps - warmup_steps - decay_steps
+    return warmup_steps, stable_steps, decay_steps
+
+
 def lr_multiplier(
     step: int,
     total_steps: int,
     *,
-    warmup: int = 20,
+    warmup: int | None = None,
+    warmup_frac: float = 0.02,
+    warmup_cap: int = 200,
     schedule: str = "wsd",
     decay_frac: float = 0.25,
-    min_ratio: float = 0.1,
+    min_ratio: float = 0.0,
 ) -> float:
-    """Learning-rate schedule multiplier at 0-indexed ``step``."""
-    warm = min(1.0, (step + 1) / max(1, warmup))
+    """Learning-rate schedule multiplier at 0-indexed ``step`` (1-indexed ``s = step + 1``).
+
+    - ``wsd`` (default, matching pretrain-experiment): linear warmup (2% capped at ``warmup_cap``),
+      constant stable phase (73%+), and ``1 - sqrt(t)`` cooldown over the final 25% down to
+      ``min_ratio`` (default ``0.0``).
+    - ``cosine``: linear warmup followed by cosine decay down to ``min_ratio``.
+    """
+    s = step + 1
+    warmup_steps, stable_steps, decay_steps = resolve_wsd_spans(
+        total_steps,
+        warmup=warmup,
+        warmup_frac=warmup_frac,
+        warmup_cap=warmup_cap,
+        decay_frac=decay_frac,
+    )
+    if warmup_steps > 0 and s <= warmup_steps:
+        return s / warmup_steps
     if schedule == "cosine":
-        progress = min(1.0, step / max(1, total_steps - 1))
-        return warm * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
+        rem = max(1, total_steps - warmup_steps)
+        progress = min(1.0, (s - warmup_steps) / rem)
+        return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
     if schedule == "wsd":
-        decay_steps = max(1, round(total_steps * decay_frac))
-        decay_start = max(warmup, total_steps - decay_steps)
-        if step < decay_start:
-            return warm
-        progress = min(1.0, (step - decay_start) / max(1, total_steps - 1 - decay_start))
-        return warm * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
+        decay_start = warmup_steps + stable_steps
+        if s <= decay_start or decay_steps == 0:
+            return 1.0
+        t = min(1.0, (s - decay_start) / decay_steps)
+        return min_ratio + (1.0 - min_ratio) * (1.0 - math.sqrt(t))
     raise ValueError(f"Unknown schedule {schedule!r}; expected 'wsd' or 'cosine'")
 
 

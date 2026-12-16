@@ -94,7 +94,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dist.add_argument("--lr", type=float, default=3e-2)
     p_dist.add_argument("--gain-lr-mult", type=float, default=1.0)
     p_dist.add_argument("--schedule", choices=("wsd", "cosine"), default="wsd")
-    p_dist.add_argument("--warmup", type=int, default=20)
+    p_dist.add_argument("--warmup", type=int, default=None, help="Explicit warmup steps (overrides --warmup-frac/--warmup-cap)")
+    p_dist.add_argument("--warmup-frac", type=float, default=0.02, help="Warmup fraction of total steps (default: 0.02)")
+    p_dist.add_argument("--warmup-cap", type=int, default=200, help="Maximum warmup steps (default: 200)")
+    p_dist.add_argument("--decay-frac", type=float, default=0.25, help="Cooldown fraction (1-sqrt decay, default: 0.25)")
+    p_dist.add_argument("--min-lr-ratio", type=float, default=0.0, help="Terminal LR multiplier at end of cooldown (default: 0.0)")
     p_dist.add_argument("--grad-clip", type=float, default=1.0)
     p_dist.add_argument("--eval-every", type=int, default=200)
     p_dist.add_argument("--no-e2e", action="store_true", help="Skip full-LM end-to-end KL evaluation")
@@ -195,6 +199,10 @@ def main(argv: list[str] | None = None) -> None:
             gain_lr_mult=args.gain_lr_mult,
             schedule=args.schedule,
             warmup=args.warmup,
+            warmup_frac=args.warmup_frac,
+            warmup_cap=args.warmup_cap,
+            decay_frac=args.decay_frac,
+            min_lr_ratio=args.min_lr_ratio,
             grad_clip=args.grad_clip,
             eval_every=args.eval_every,
             eval_e2e=not args.no_e2e,

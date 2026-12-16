@@ -31,7 +31,7 @@ from .adapter import (
 from .cache import DEFAULT_N_EVAL_E2E, DEFAULT_N_EVAL_LAYER, TeacherCache
 from .dga import DGALayer
 from .ica import make_control_basis
-from .optim import build_optimizers, lr_multiplier, set_lr_multiplier
+from .optim import build_optimizers, lr_multiplier, resolve_wsd_spans, set_lr_multiplier
 from .paths import SUMMARY, ica_path, model_stem, run_dir
 
 
@@ -242,7 +242,11 @@ def distill(
     lr: float = 3e-2,
     gain_lr_mult: float = 1.0,
     schedule: str = "wsd",
-    warmup: int = 20,
+    warmup: int | None = None,
+    warmup_frac: float = 0.02,
+    warmup_cap: int = 200,
+    decay_frac: float = 0.25,
+    min_lr_ratio: float = 0.0,
     grad_clip: float = 1.0,
     eval_every: int = 200,
     eval_e2e: bool = True,
@@ -262,10 +266,14 @@ def distill(
     out_dir.mkdir(parents=True, exist_ok=True)
     SUMMARY.mkdir(parents=True, exist_ok=True)
 
+    warmup_steps, stable_steps, decay_steps = resolve_wsd_spans(
+        steps, warmup=warmup, warmup_frac=warmup_frac, warmup_cap=warmup_cap, decay_frac=decay_frac
+    )
     t0 = time.time()
     log(
         f"=== Stage 2+3 Distill: {cache.model_id} | run={name} | basis={basis} b={threshold:+.1f} "
-        f"pin={pin} opt={optimizer} lr={lr:g} steps={steps} B={batch_size} dtype={compute_dtype} dev={device} ==="
+        f"pin={pin} opt={optimizer} lr={lr:g} steps={steps} ({schedule} {warmup_steps}/{stable_steps}/{decay_steps}) "
+        f"B={batch_size} dtype={compute_dtype} dev={device} ==="
     )
 
     # 1. Build lightweight TeacherAttention + ICA-absorbed DGALayer per target attention layer
@@ -371,7 +379,16 @@ def distill(
             if step + 1 < steps:
                 fut = prefetcher.submit(_fetch, _next_batch(step + 1))
 
-            mult = lr_multiplier(step, steps, warmup=warmup, schedule=schedule)
+            mult = lr_multiplier(
+                step,
+                steps,
+                warmup=warmup,
+                warmup_frac=warmup_frac,
+                warmup_cap=warmup_cap,
+                schedule=schedule,
+                decay_frac=decay_frac,
+                min_ratio=min_lr_ratio,
+            )
             set_lr_multiplier(optimizers, mult)
 
             for opt in optimizers:
@@ -457,7 +474,13 @@ def distill(
         "lr": lr,
         "gain_lr_mult": gain_lr_mult,
         "schedule": schedule,
-        "warmup": warmup,
+        "warmup_steps": warmup_steps,
+        "stable_steps": stable_steps,
+        "decay_steps": decay_steps,
+        "warmup_frac": warmup_frac,
+        "warmup_cap": warmup_cap,
+        "decay_frac": decay_frac,
+        "min_lr_ratio": min_lr_ratio,
         "grad_clip": grad_clip,
         "dtype": str(compute_dtype),
         "device": str(device),

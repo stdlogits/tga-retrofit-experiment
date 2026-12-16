@@ -130,3 +130,79 @@ L11: 0.194, L15: 0.174, L19: 0.141, L23: 0.126), with `z` mean within ±0.01 and
   (`0.5`, `cos ≈ 0.55–0.81`); comparing `NorMuonH` vs. `AdamW` on blind unit legibility and lens-read sharpness is open.
 - Generalizing to full-RoPE dense models (`Qwen3-1.7B`/`8B`, `OLMo 3`, `Gemma 4`) and higher thresholds (`b = +2`).
 
+---
+
+## 3. Long-horizon pre-norm SiLU retrofit on a natively NoPE model: Olmicro-810M-base
+
+*First multi-family test and long-horizon distillation using the `pretrain-experiment`-aligned WSD schedule (2% linear
+warmup capped at 200 steps, 73%+ constant stable phase, 25% $1 - \sqrt{t}$ cooldown to 0).*
+
+### Setup
+
+- **Model:** `allenai/olmicro-810m-base` (15 layers, 3 gated NoPE full-attention layers `L4, L9, L14` with `H = 16`,
+  `KV = 8`, `head_dim = 128`, `d_model = 1024`, separate `attn_gate`, and 12 frozen Gated DeltaNet layers). Because
+  Olmicro is natively NoPE, this isolates the pure cost of adding pre-norm key SiLU without removing RoPE.
+- **Cache (`data/cache/olmicro-810m-base_T512`):** 128 calibration/eval docs (64 even fit, 64 odd held-out) + 4,096
+  unique training docs of 512 tokens (`act-dclm.jsonl`) in BF16 (12.38 GB, built in 192.1s at 22.6 docs/s).
+- **Stage 1 (`ica`, `post_norm`, full 128 dims):** all 24 `(layer, kv)` heads fitted with split-half checks in 23.1s
+  (`data/summary/ica_olmicro-810m-base_post_norm.md`). Live ranks: 127 at L4, 128 at L9, 120–121 at L14.
+- **Stages 2+3 (`distill`):** `ica_b+1.0_pin_normuonh_s8000` (`b = +1.0`, `pin = True`, `NorMuonH` Hyperball + `NAdam`,
+  `lr = 0.03`, WSD `160 / 5840 / 2000` with $1 - \sqrt{t}$ decay to 0, 8,000 local steps × batch 8 = 32.8M tokens,
+  682.5s at 85.3 ms/step; `data/summary/distill_olmicro-810m-base_ica_b+1.0_pin_normuonh_s8000.md`).
+- **Stage 4 (`interpret`):** 64 held-out docs in the frozen student's forward pass (3.1s) plus all 3,072 units read
+  through Olmicro-810M's released S-lens and R-lens (10.9s; `data/summary/cards_olmicro-810m-base_ica_b+1.0_pin_normuonh_s8000.md`).
+
+### Results
+
+| stage | e2e KL (32 docs) | e2e Δloss | mean layer KL (16 docs) | pass rate | key PR | work PR |
+|---|---:|---:|---:|---:|---:|---:|
+| untrained (ICA init) | 0.1081 | +0.1040 | 1.0999 | — | — | — |
+| distilled (pinned, 8000 steps) | 0.0076 | +0.0066 | 0.1079 | 0.143–0.150 | 33.6–35.6 | 19.7–23.1 |
+| **distilled (frozen pure condition `s`)** | **0.0075** | **+0.0065** | **0.1079** | **0.143–0.150** | **33.6–35.6** | **19.7–23.1** |
+
+Per-layer frozen attention KL: L4 `0.9780 → 0.1165`, L9 `1.4520 → 0.1141`, L14 `0.8698 → 0.0930` (`z` mean within
+±0.01, `z` std 1.01 everywhere).
+
+Held-out mean layer KL trajectory across the WSD schedule (`160` warmup / `5840` stable / `2000` $1 - \sqrt{t}$ cooldown):
+
+| step | 0 (init) | 1000 | 2000 | 3000 | 4000 | 5000 | 6000 (end stable) | 7000 | 8000 (end cooldown) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| mean layer KL | 1.0999 | 0.1766 | 0.1596 | 0.1546 | 0.1511 | 0.1504 | 0.1491 | 0.1173 | **0.1079** |
+
+### Key observations
+
+- **Pure key-SiLU retrofit closes 93.8% of the gap to +0.0065 nats:** without RoPE removal overhead, a frozen
+  condition-`s` key SiLU at `b = +1.0` (~15% pass rate) costs only **+0.0065 nats** end-to-end (KL 0.0075), with
+  work concentrated on 19–23 of 128 channels per KV head.
+- **The $1 - \sqrt{t}$ cooldown drives a sharp final drop:** held-out mean layer KL plateaus near `0.150` through the
+  stable phase (steps 3000–6000) and then drops 28% relative (`0.1491 → 0.1079`) during the 2,000-step $1 - \sqrt{t}$
+  cooldown.
+- **Frozen equivalence holds after 8,000 steps:** pinned EMA (`0.0076 / +0.0066`) and frozen exported (`0.0075 / +0.0065`)
+  match cleanly.
+- **By eye, long-adapted Olmicro units read with textbook clarity across both lenses and activations**
+  (`data/summary/cards_olmicro-810m-base_ica_b+1.0_pin_normuonh_s8000.md`):
+  - **Violence / crime match unit (`L4 kv0 c92`, `cos(k, q) = +0.81`):** key S *violent · dangerous · brutality ·
+    terrorism · criminals*, key R *deadly · retaliation · lethal · victims*, query S *violent · dangerous · violence ·
+    brutality · lethal*, top events *bruised by ⟦striking⟧ → ⟪struck⟫*, *cyber-c⟦rim⟧ → ⟪rim⟫inals*, *⟦shooters⟧ →
+    ⟪shooters⟫*.
+  - **Predicate-adjective lookup (`L14 kv0 c20`, `cos(k, init)=0.54`, `cos(q, init)=0.80`):** key S *unnecessarily ·
+    knowledgeable · meticulous · sophisticated*, query S_z *are · be · becomes · is · been*, query R *commercially ·
+    successful · prominent · soluble · profitable*, top events *Indian Idol ⟦is⟧ → ⟪compelling⟫ (0.96)*, *An even
+    ⟦less⟧ → less ⟪secure⟫ (0.85)*, *what ⟦is⟧ → ⟪unpredictable⟫*.
+  - **Definite article (`L14 kv1 c73`, `cos(q, init)=0.96`):** key S *the · The · THE*, key R *same · aforementioned ·
+    following · easiest*, top keys all `⟪the⟫` / `⟪The⟫`.
+  - **Em/en-dashes (`L14 kv1 c19`):** key S `‑ · -- · —`, query R_z `— · -- · – · —in · —the`, top events attending
+    from post-dash clauses back to `⟪–⟫` / `⟪—⟫` at 0.58–0.94 mass.
+  - **Modal verbs (`L14 kv1 c96`, `cos(q, init)=0.95`):** key R *be · generalize · correlate · solve · accomplish* (bare
+    infinitives), top keys `⟪could⟫`, `⟪can⟫`, `⟪may⟫`, `⟪to⟫`.
+  - **Degree adjectives & intensifiers (`L14 kv2 c77`, `c94`):** key S *mild · deep · pure · extreme* / *final ·
+    extremely · maximum*, query R *very · completely · greatly · nearly*, top events *a ⟦long⟧ → a ⟪long⟫-established /
+    ⟪long⟫-distance / ⟪long⟫ time (0.88–0.95)*.
+  - **Topic / domain match unit (`L9 kv1 c25`, `cos(k, q) = +0.37`)** and **abstract entity nouns (`L9 kv1 c127`)**:
+    *An even less ⟦secure⟧ → less secure ⟪option⟫ (0.80)*, *unw⟦elcome⟧ → welcome ⟪experience⟫ (0.77)*, *the ⟦new⟧ →
+    the new ⟪state⟫ (0.86)*.
+  - **Nullspace sink recruitment persists even in natively NoPE models:** L4's single dead nullspace channel (`L4 kv1 c127`,
+    `rank = 127`, `rate = 0.016`, `cos(k, init) = 0.02`) is recruited as a dedicated document-start sink (every top event
+    attends to doc position 0 at 0.54–0.83 mass).
+
+
