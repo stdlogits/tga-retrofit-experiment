@@ -1,0 +1,51 @@
+import torch
+import torch.nn.functional as F
+
+from dga_retrofit.adapter import AttnSpec, TeacherAttention, apply_rope, causal_mask
+
+
+def test_teacher_attention_per_head_and_full_proj_norms():
+    torch.manual_seed(0)
+    B, T, D, H, KV, HD = 2, 16, 32, 4, 2, 8
+    x = torch.randn(B, T, D)
+    mask = causal_mask(T, x.device)
+    cos = torch.cos(torch.linspace(0, 1, T * 4)).view(1, T, 4)
+    sin = torch.sin(torch.linspace(0, 1, T * 4)).view(1, T, 4)
+
+    for full_proj in (False, True):
+        sp = AttnSpec(
+            layer=0, d_model=D, q_heads=H, kv_heads=KV, head_dim=HD, scaling=HD ** -0.5,
+            rotary_dim=4, sliding_window=None, gated=False, gate_in_q=False, fused_qkv=False,
+            k_eq_v=False, has_q_norm=True, has_k_norm=True,
+            q_norm_full_proj=full_proj, k_norm_full_proj=full_proj,
+            q_norm_eps=1e-6, k_norm_eps=1e-6, has_q_bias=False, has_k_bias=False, kind="full_attention",
+        )
+        w = {
+            "Wq": torch.randn(H * HD, D),
+            "Wk": torch.randn(KV * HD, D),
+            "bq": None,
+            "bk": None,
+            "q_gain": 1.0 + 0.1 * torch.randn(H, HD),
+            "k_gain": 1.0 + 0.1 * torch.randn(KV, HD),
+        }
+        ta = TeacherAttention(sp, w, compute_dtype=torch.float32)
+        lp, qh, _kh = ta.attn_logp(x, cos, sin, mask)
+        assert lp.shape == (B, H, T, T)
+        assert torch.allclose(lp.exp().sum(dim=-1), torch.ones(B, H, T), atol=1e-5)
+
+        # Verify manual reference matches TeacherAttention
+        q_raw = F.linear(x, w["Wq"]).view(B, T, H, HD)
+        if full_proj:
+            qf = q_raw.flatten(-2)
+            q_ref = (qf * torch.rsqrt(qf.pow(2).mean(-1, keepdim=True) + 1e-6)).view(B, T, H, HD) * w["q_gain"]
+        else:
+            q_ref = q_raw * torch.rsqrt(q_raw.pow(2).mean(-1, keepdim=True) + 1e-6) * w["q_gain"]
+        assert (qh - q_ref).abs().max().item() < 1e-5
+
+
+def test_apply_rope_partial_and_nope():
+    x = torch.randn(2, 4, 10, 16)
+    assert torch.equal(apply_rope(x, None, None), x)
+    cos = torch.ones(1, 10, 8)
+    sin = torch.zeros(1, 10, 8)
+    assert torch.allclose(apply_rope(x, cos, sin), x)
