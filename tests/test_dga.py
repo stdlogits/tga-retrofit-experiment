@@ -104,25 +104,16 @@ def test_freeze_matches_eval_exactly():
     assert 1.0 <= wpr <= sp.head_dim
 
 
-def test_tga_pin_and_freeze_equivalence():
+def test_tga_freeze_and_roundtrip():
     torch.manual_seed(3)
     sp = _tiny_spec()
     layer = DGALayer(sp, threshold=0.0, q_gate=True)
-    layer.train()
-    q_raw = torch.randn(4, 24, sp.q_heads, sp.head_dim)
-    offset = torch.randn(1, 1, sp.q_heads, sp.head_dim) * 100.0
-    zq0 = layer._pin(q_raw, layer.q_pin_mean, layer.q_pin_var)
-    zq1 = layer._pin(q_raw + offset, layer.q_pin_mean, layer.q_pin_var)
-    assert (zq0 - zq1).abs().max().item() < 1e-4
-
     with torch.no_grad():
-        layer.q_proj.normal_(0, 0.1)
-        layer.k_proj.normal_(0, 0.1)
+        layer.q_proj.normal_(0, 0.2)
+        layer.k_proj.normal_(0, 0.2)
         layer.q_gain.uniform_(0.5, 2.5)
         layer.pin_mean.normal_(0, 0.5)
         layer.pin_var.uniform_(0.2, 3.0)
-        layer.q_pin_mean.normal_(0, 0.5)
-        layer.q_pin_var.uniform_(0.2, 3.0)
     layer.eval()
     frozen = layer.freeze()
 
@@ -130,14 +121,12 @@ def test_tga_pin_and_freeze_equivalence():
     mask = causal_mask(20, x.device)
     lp0, q0, k0, z0 = layer.attn_logp(x, mask, return_all=True)
     lp1, q1, k1, z1 = frozen.attn_logp(x, mask, return_all=True)
-    assert (q0 - q1).abs().max().item() < 1e-5
+    assert (q0 - q1).abs().max().item() < 1e-6
     assert (k0 - k1).abs().max().item() < 1e-5
     assert (z0 - z1).abs().max().item() < 1e-5
     assert (lp0 - lp1).abs().max().item() < 1e-5
 
-    # Round-trip through export_state / from_checkpoint_state
-    restored = DGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=True)
-    restored.eval()
+    restored = DGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=True).eval()
     lp2, q2, k2, _ = restored.attn_logp(x, mask, return_all=True)
     assert (q1 - q2).abs().max().item() < 1e-6
     assert (k1 - k2).abs().max().item() < 1e-6
@@ -153,33 +142,3 @@ def test_clamp_positive_q_gain():
     assert (layer.q_gain > 0).all()
     assert abs(layer.q_gain.min().item() - 1e-4) < 1e-8
     assert abs(layer.q_gain.max().item() - 3.0) < 1e-6
-
-
-def test_tga_unpinned_q_freeze_and_roundtrip():
-    torch.manual_seed(4)
-    sp = _tiny_spec()
-    layer = DGALayer(sp, threshold=0.0, q_gate=True, pin_q=False)
-    assert layer.q_pin_mean is None and layer.q_pin_var is None
-    with torch.no_grad():
-        layer.q_proj.normal_(0, 0.2)
-        layer.k_proj.normal_(0, 0.2)
-        layer.q_gain.uniform_(0.5, 2.5)
-        layer.pin_mean.normal_(0, 0.5)
-        layer.pin_var.uniform_(0.2, 3.0)
-    layer.eval()
-    frozen = layer.freeze()
-    assert frozen.q_bias_frozen is None
-
-    x = torch.randn(2, 20, sp.d_model)
-    mask = causal_mask(20, x.device)
-    lp0, q0, k0, _ = layer.attn_logp(x, mask, return_all=True)
-    lp1, q1, k1, _ = frozen.attn_logp(x, mask, return_all=True)
-    assert (q0 - q1).abs().max().item() < 1e-6
-    assert (k0 - k1).abs().max().item() < 1e-5
-    assert (lp0 - lp1).abs().max().item() < 1e-5
-
-    restored = DGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=True).eval()
-    lp2, q2, k2, _ = restored.attn_logp(x, mask, return_all=True)
-    assert (q1 - q2).abs().max().item() < 1e-6
-    assert (k1 - k2).abs().max().item() < 1e-6
-    assert (lp1 - lp2).abs().max().item() < 1e-6

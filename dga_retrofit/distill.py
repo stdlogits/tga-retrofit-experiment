@@ -232,8 +232,6 @@ def distill(
     basis: str = "ica",
     threshold: float = DEFAULT_THRESHOLD,
     q_gate: bool = False,
-    pin_q: bool = True,
-    positive_q_gain: bool = False,
     steps: int = DEFAULT_STEPS,
     ref_steps: int | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
@@ -253,18 +251,14 @@ def distill(
     compute_dtype = parse_dtype(dtype_name, device)
     effective_ref = steps if ref_steps is None else ref_steps
     warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=effective_ref)
-    eff_pin_q = bool(pin_q) and bool(q_gate)
-    gate_tag = ("tga_" if eff_pin_q else "tga_unpinq_") if q_gate else ""
-    pos_tag = "posqg_" if positive_q_gain else ""
-    name = run_name or f"{gate_tag}{pos_tag}{basis}_b{threshold:+.1f}_s{steps}"
+    gate_tag = "tga_" if q_gate else ""
+    name = run_name or f"{gate_tag}{basis}_b{threshold:+.1f}_s{steps}"
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
     SUMMARY.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
-    arch_tag = ("TGA (Q+K SiLU, S)" if eff_pin_q else "TGA (Q+K SiLU, S, unpinned Q)") if q_gate else "DGA (K SiLU, s)"
-    if positive_q_gain:
-        arch_tag += ", q_gain>0"
+    arch_tag = "TGA (Q+K SiLU, S, unpinned Q, q_gain>0)" if q_gate else "DGA (K SiLU, s)"
     log(
         f"=== Stage 2+3 Distill [{arch_tag}]: {cache.model_id} | run={name} | basis={basis} b={threshold:+.1f} "
         f"lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
@@ -285,7 +279,7 @@ def distill(
         ropes[l] = cache.rope_on(l, device)
         ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=compute_dtype).to(device)
         st = DGALayer.from_teacher_and_basis(
-            sp, cache.teacher_weights[l], bases[l], threshold=threshold, q_gate=q_gate, pin_q=eff_pin_q
+            sp, cache.teacher_weights[l], bases[l], threshold=threshold, q_gate=q_gate
         ).to(device)
         x_cal = cache.load_x(l, calib_batch, device=device)
         cal_info = st.calibrate_init(ta, x_cal, ropes[l][0], ropes[l][1], masks[l], cache.skip)
@@ -375,7 +369,7 @@ def distill(
 
             for opt in optimizers:
                 opt.step()
-            if positive_q_gain:
+            if q_gate:
                 for st in students.values():
                     st.clamp_positive_q_gain()
 
@@ -434,8 +428,6 @@ def distill(
         "basis": basis,
         "threshold": threshold,
         "q_gate": q_gate,
-        "pin_q": eff_pin_q,
-        "positive_q_gain": positive_q_gain,
         "steps": steps,
         "ref_steps": effective_ref,
         "warmup_steps": warmup_steps,
@@ -486,15 +478,11 @@ def distill(
 def _format_distill_report(m: dict, att_layers: list[int]) -> str:
     cfg = m["config"]
     q_gate = cfg.get("q_gate", False)
-    pin_q = cfg.get("pin_q", q_gate)
-    pos_qg = cfg.get("positive_q_gain", False)
     arch_desc = (
-        ("NoPE + pre-norm Q+K SiLU (triply gated, condition `S`)" if pin_q else "NoPE + pre-norm Q+K SiLU (triply gated, condition `S`, unpinned Q)")
+        "NoPE + pre-norm Q+K SiLU (triply gated, condition `S`, unpinned Q, `q_gain > 0`)"
         if q_gate
         else "NoPE + pre-norm key SiLU (doubly gated, condition `s`)"
     )
-    if pos_qg:
-        arch_desc += ", `q_gain > 0`"
     title_prefix = "TGA" if q_gate else "DGA"
     lines = [
         f"# {title_prefix} Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
