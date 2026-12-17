@@ -399,6 +399,7 @@ Direct inspection of `cards_olmicro-810m-base_tga_b+0.0_s4000_ref2k.md` and `car
 | TGA pinned `q`, **`q_gain > 0`** | 0.05 | 0.0993 | 0.0079 (+0.0069) | 93.3% | **2.21** | **0.52** | **13.6%** | 24 / 24 | 63.3% | 0.135 / 0.192 |
 | TGA **unpinned `q`, `q_gain > 0`** | 0.03 | **0.0601** | **0.0043 (+0.0037)** | 99.1% | 0.97 | 0.84 | 24.3% | **0 / 24** | **10.4%** | **0.431 / 0.689** |
 | TGA **unpinned `q`, free `q_gain`** | 0.03 | **0.0601** | **0.0043 (+0.0039)** | 99.1% | 0.98 | 0.84 | — | **0 / 24** | 11.2% | 0.428 / 0.683 |
+| TGA unpinned `k` + `q`, `q_gain > 0` *(escaped)* | 0.03 | 0.0146 | 0.0008 (+0.0009) | ~100% | 0.54 | 0.98 | — | — | — | *(K: `rate=1.000`, `+3.11σ`, `key PR=60–76`)* |
 
 *(2k Olmicro LR screens: pinned `q_gain > 0` peaks at `lr = 0.05` [`0.1067` vs. `0.1084` @ `0.03`, `0.1096` @ `0.08`; `b = -1.0` gives `0.0425 / 0.0030`]; unpinned `q_gain > 0` peaks at `lr = 0.03` [`0.0659` vs. `0.0663` @ `0.05`].)*
 
@@ -409,6 +410,7 @@ Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmi
 3. **Unpinning `q` (`--no-pin-q`) eliminates all 24 / 24 twin-key pairs (`24/24 → 0/24`), slashes KL (`0.0993 → 0.0601`, e2e `0.0079 → 0.0043`), lifts top-10 ICA retention above DGA (`cos(k,0) = 0.431`, `cos(q,0) = 0.689`), and makes `q_gain < 0` vanish even without `--positive-q-gain` (`0.1%`, `min = -0.26`) — but opens two classic SiLU escapes on `q`:**
    - **Global positive drift toward linear:** median pre-SiLU `mean/std` drifts to `+0.95σ` (`q_rate` median `0.84`, `pos-tok PR` rises `13.6% → 24.3%`, e.g. `L4 kv0 c84` at `rate = 0.94`, `L14 kv1 c62` at `rate = 0.98`), trading away much of TGA's query sparsity.
    - **SiLU negative-lobe sign-flip escape on repulsive queries:** under `q_gain > 0`, a small subset of repulsive channels (`L4 kv0 c21` `qg = +23.36`, `L9 kv0 c117` `qg = +13.41`) shift `q_pre` to `-0.64 ± 0.28` (`rate = 0.01`) so 99% of tokens sit in SiLU's `(-0.278, 0)` negative trough, then multiply by `q_gain = +13..+23` to synthesize a full-strength negative query (`q_eff rms = 4.2`) while staying strictly `q_gain > 0`.
+4. **Pinning `k` remains mandatory under TGA:** leaving both `k` and `q` unpinned triggers a total softmax shift escape (`K` median `mean/std = +3.11σ`, `rate = 1.000`, `key PR = 60–76`, `k_kurt = 0.48`, dragging `Q` to `+1.87σ`, `rate = 0.980`, `q_gain` median `7.39` / max `61.50`, `layer KL = 0.0146`, `e2e KL = 0.0008`), because softmax's shift invariance on keys holds for any query gate. **Unpinned `q` + `q_gain > 0` + pinned `k` (`b = 0.0`, `lr = 0.03`) is therefore ratified as the single canonical `--q-gate` TGA path**, and the intermediate dials (`--no-pin-q`, `--positive-q-gain`) are removed.
 
 ---
 
