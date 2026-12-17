@@ -1,11 +1,15 @@
 # Findings
 
-Measured results for retrofitting Doubly Gated Attention (NoPE + key SiLU) into pretrained transformers.
+Measured results for retrofitting Doubly Gated Attention (DGA: NoPE + pre-norm key SiLU, condition `s`) and Triply
+Gated Attention (TGA: `--q-gate`, condition `S`, adding an unpinned pre-norm query SiLU with `q_gain > 0`) into
+pretrained transformers.
 
 Section 1 records the exploratory post-norm baseline carried over from neuron-lens's `qk-basis` exploration
 (`data/summary/baseline_qwen3.5-2b_*.{md,json}`), which established the viability of key-gate retrofitting and the
-design constraints (ICA initialization, pinned operating point, local distillation, NoPE). Subsequent sections record
-the standardized pre-norm SiLU (condition `s`) pipeline built in this repository.
+design constraints (ICA initialization, pinned operating point, local distillation, NoPE). Sections 2–5 develop and
+ratify the standardized pre-norm key-SiLU (`s`, `b = 0.0`) pipeline; Section 6 develops and ratifies canonical TGA
+(`S`, unpinned Q + `q_gain > 0` + pinned K); Section 7 ablates Stage 1 basis alternatives across both architectures and
+models.
 
 ---
 
@@ -487,6 +491,12 @@ Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmi
 
 ## 8. Synthesis and parked next steps
 
+### Current ratified retrofitting technique
+
+- **Stage 1 (Basis):** full-head live-subspace `logcosh` FastICA (`--basis ica`, skew-oriented, exact invertible nullspace completion).
+- **Stage 2+3 (Distillation):** ICA absorbed into `W_q`/`W_k`, RoPE removed (NoPE), pinned pre-norm key SiLU at **`b = 0.0`** (`k = rms_normalize(silu(pin(W_k x)))`), and either linear `HeadRMSNorm` queries (**DGA**, default, condition `s`) or unpinned pre-norm query SiLU with **`q_gain > 0`** projected after every step (**canonical TGA**, `--q-gate`, condition `S`). Trained locally on forward attention KL `KL(A_T || A_S)` with `NorMuonH` (Hyperball on `W_q`, `W_k`) + `NAdam` (on `q_gain`), `lr = 0.03`, `B = 16`, unclipped, under `pretrain-experiment`'s WSD+`rsqrt` schedule (`2%` warmup and `1/sqrt(t)` decay past `75%` of `--ref-steps`, plus `25%` `1 - sqrt(u)` cooldown to 0).
+- **Export (`freeze()`):** folds key `(pin_mean, pin_var, b)` into `(k_proj_frozen, k_bias_frozen)` with zero loss to 4 decimal places, leaving pure condition-`s`/`S` inference with no extra basis matrices or runtime pinning ops.
+
 ### Cross-run comparison (full head gated under NoPE)
 
 | run | model | condition & `b` | RoPE removed? | training tokens | init e2e KL (Δloss) | frozen e2e KL (Δloss) | gap closed | mean layer KL | work PR |
@@ -494,42 +504,50 @@ Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmi
 | §1 post-norm baseline (Adam) | Qwen3.5-2B (6 attn) | `s`, `b=+1.0` | yes (64/256) | 2.0M | .254 (+.231) | .038 (+.034) | 85% | .15–.27 | 29–42 / 256 |
 | §2 pre-norm SiLU (`NorMuonH`) | Qwen3.5-2B (6 attn) | `s`, `b=+1.0` | yes (64/256) | 2.0M | .261 (+.245) | .032 (+.026) | 90% | .180 | 35–44 / 256 |
 | **§5 ratified DGA (`NorMuonH` `rsqrt`)** | **Qwen3.5-2B (6 attn)** | **`s`, `b=0.0`** | **yes (64/256)** | **32.8M** | .189 (+.176) | **.0077 (+.0042)** | **97.6%** | **.0567** | 43–57 / 256 |
-| §6 TGA (`--q-gate`, `NorMuonH` `rsqrt`) | Qwen3.5-2B (6 attn) | `S`, `b=0.0` | yes (64/256) | 32.8M | .355 (+.361) | .0136 (+.0101) | 97.2% | .0882 | 33–38 / 256 |
+| §7 canonical TGA (`--q-gate`, `2k`) | Qwen3.5-2B (6 attn) | `S`, `b=0.0` | yes (64/256) | 16.4M | .248 (+.236) | .0107 (+.0076) | 96.8% | .0767 | 45–51 / 256 |
 | §3–4 DGA (`NorMuonH` `rsqrt`, 32k) | Olmicro-810M (3 attn) | `s`, `b=+1.0` | no (native NoPE) | 262.1M | .112 (+.110) | .0066 (+.0052) | 95.3% | .0971 | 21–25 / 128 |
 | **§4 ratified DGA (`NorMuonH` `rsqrt`)** | **Olmicro-810M (3 attn)** | **`s`, `b=0.0`** | **no (native NoPE)** | **32.8M** | .095 (+.089) | **.0027 (+.0027)** | **97.0%** | **.0424** | 20–26 / 128 |
-| §6 TGA (`--q-gate`, `NorMuonH` `rsqrt`) | Olmicro-810M (3 attn) | `S`, `b=0.0` | no (native NoPE) | 32.8M | .058 (+.055) | .0079 (+.0070) | 87.3% | .0977 | 18–20 / 128 |
+| §6 canonical TGA (`--q-gate`, `4k`) | Olmicro-810M (3 attn) | `S`, `b=0.0` | no (native NoPE) | 32.8M | .087 (+.084) | .0043 (+.0037) | 95.6% | .0601 | 23–25 / 128 |
 
 ### What this establishes
 
-1. **Pre-norm key SiLU (condition `s`, `b = 0.0`) can be retrofitted directly into pretrained weights** with zero inference-time
-   basis matrices or pinning ops: ICA absorbs cleanly into `(W_q, W_k)`, pinning closes the offset escape during
-   distillation, and `freeze()` folds running statistics and `b` into `(k_proj_frozen, k_bias_frozen)` without loss.
-2. **Low end-to-end cost on both natively NoPE and partial-RoPE hybrids:** at ratified `b = 0.0` (`4k` × `B = 16` `rsqrt`,
-   32.8M tokens), retrofitting costs only **+0.0027 nats** (`0.0027` e2e KL) on Olmicro-810M and **+0.0042 nats**
-   (`0.0077` e2e KL, 97.6% gap closed) on partial-RoPE Qwen3.5-2B, with zero negative-lobe escapes.
+1. **Pre-norm key SiLU (condition `s`, `b = 0.0`) can be retrofitted directly into pretrained weights** with zero
+   inference-time basis matrices or pinning ops: ICA absorbs cleanly into `(W_q, W_k)`, pinning closes the softmax shift
+   escape during distillation, and `freeze()` folds running statistics and `b` into `(k_proj_frozen, k_bias_frozen)`
+   without loss.
+2. **Low end-to-end cost on both natively NoPE and partial-RoPE hybrids:** at ratified `b = 0.0` (`4k × B = 16` `rsqrt`,
+   32.8M tokens), DGA retrofitting costs only **+0.0027 nats** (`0.0027` e2e KL) on Olmicro-810M and **+0.0042 nats**
+   (`0.0077` e2e KL, 97.6% gap closed) on partial-RoPE Qwen3.5-2B, with zero key negative-lobe escapes.
 3. **Both threshold choice (`b = 0.0`) and WSD+`rsqrt` decay matter:** high `b` (`+1.0` at 32k, `+2.0` immediately)
-   triggers a pin-proof SiLU negative-lobe escape, whereas `b = 0.0` keeps >90% of key energy in the pass lobe with
-   `0 / 3,072` escapes; `1/sqrt(t)` extended-stable decay plus 25% `1 - sqrt(u)` cooldown drives clean convergence
-   without stalling in the stable-phase noise floor.
-4. **Adding a query SiLU (TGA, condition `S`) splits retrofitted units into two regimes:** ~93–94% of units gain clean
-   one-sided sparse queries (`q_pos_E = 93.3%`, `q_PR` halved), but a 6–7% high-`|q_gain|` / negative-`q_gain` tail
-   recovers linear/repulsive query terms and dominates top work ranks (`62.5%` Olmicro / `93.3%` Qwen3.5-2B of top-10),
-   doubling KL relative to key-only DGA.
-5. **Live ICA concept units survive deep adaptation and nullspace dims absorb sink/positional roles:** featured units
+   triggers a pin-proof SiLU negative-lobe escape on keys, whereas `b = 0.0` keeps >90% of key energy in the pass lobe
+   with `0 / 3,072` escapes; `1/sqrt(t)` extended-stable decay plus 25% `1 - sqrt(u)` cooldown converges cleanly without
+   stalling in the stable-phase noise floor.
+4. **Canonical TGA (`--q-gate`, condition `S`) requires asymmetric pinning — unpinned `q` with `q_gain > 0`, pinned `k`:**
+   zero-mean pinning on `q` forbids single-channel universal/sink queries and forces `24/24` (Olmicro) and `12/12`
+   (Qwen3.5-2B) KV heads into high-gain twin-key pairs; unpinning `q` with `q_gain > 0` eliminates all twin-key pairs
+   (`0/24`, `0/12`), nearly halves TGA KL (`0.0043 / +0.0037` on Olmicro 4k; `0.0107 / +0.0076` on Qwen3.5-2B 2k), and
+   makes queries 99% non-negative (`q_kurt ≈ 1.0–1.1`), with only `2–5%` SiLU negative-lobe query escapes. Leaving `k`
+   unpinned still triggers a total softmax shift escape (`rate = 1.000`, `+3.1σ`), so `k` pinning stays mandatory.
+5. **Standard `logcosh` FastICA remains the best all-around Stage 1 basis:** even at `4k` `NorMuonH` `b = 0.0` (where
+   `native` self-organizes better than under §1's Adam 1k `b = +1.0`), all ICA starts beat `native` on kurtosis, PR, and
+   cross-architecture stability; `skew-ica` and `skew-joint-ica` match or edge out `ica` on Olmicro fidelity, but
+   standard `ica` retains the sharpest keys and far higher Stage 1 stability (`0.65–0.75` vs. `0.24–0.44`) on
+   `head_dim = 256` partial-RoPE Qwen3.5-2B.
+6. **Live ICA concept units survive deep adaptation and nullspace dims absorb sink/positional roles:** featured units
    retain strong cosine to their ICA start and read cleanly through both S- and R-lenses, while rank-deficient nullspace
    channels are recruited for document-start sinks in both Qwen3.5-2B and Olmicro-810M.
 
 ### Open questions (for when the thread is picked up)
 
-- **TGA top-rank cleanup (`q_gain > 0` / gain regularization / `b = -1.0`):** test whether constraining `q_gain` or
-  relaxing the query gate to `b = -1.0` eliminates the high-`|q_gain|` top-work takeover while keeping sparse queries,
-  and compare against from-scratch `pretrain-experiment` condition `S`.
-- **Blind legibility rating (`neuron-lens` §34 protocol):** blind-rate retrofitted DGA (`s`) and TGA (`S`) units against
-  native-started retrofits and unretrofitted ICA/rotated controls, and run a full query-neuron lens-coverage census over
-  `reads.parquet`.
+- **ReLU / ReLU² vs. SiLU on queries (and/or keys):** every remaining escape we observed (high-`b` keys in DGA and the
+  `2–5%` negative-lobe query escapes in canonical TGA) exploits SiLU's `(-0.278, 0)` trough; testing a strictly
+  non-negative gate (`ReLU` or `ReLU²`) would close that trough by construction.
+- **Blind legibility rating (`neuron-lens` §34 protocol):** blind-rate retrofitted DGA (`s`) and canonical TGA (`S`)
+  units against `native`-started retrofits and unretrofitted ICA/rotated controls, and run a full query-neuron
+  lens-coverage census over `reads.parquet`.
 - **Full-RoPE dense transformers:** test `Qwen/Qwen3-1.7B`/`8B`, `OLMo 3`, or `Gemma 4` where every layer is softmax
-  attention with full RoPE (`RD = head_dim`), measuring how far RoPE→NoPE + key SiLU scales when there are no DeltaNet
-  layers carrying recency.
+  attention with full RoPE (`RD = head_dim`), measuring how far RoPE→NoPE + pre-norm SiLU scales when there are no
+  DeltaNet layers carrying recency.
 - **Comparison with from-scratch condition `s` and `S`:** measure pre-SiLU channel means, pass rates, work PR, `q_gain`
   distributions, and ICA-vs-native alignment in `pretrain-experiment` checkpoints.
 

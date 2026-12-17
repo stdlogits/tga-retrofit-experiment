@@ -1,25 +1,22 @@
-"""Stage 2 — Pre-norm SiLU Doubly Gated Attention (DGA) layer (condition ``s``, NoPE).
+"""Stage 2 — Pre-norm SiLU DGA (condition ``s``) and canonical TGA (condition ``S``) layer (NoPE).
 
 Absorbs the Stage 1 ICA rotation directly into ``W_k`` and ``W_q`` at initialization, removes RoPE
 (NoPE), applies pinned pre-norm SiLU on the keys followed by weightless RMSNorm (matching
-``pretrain-experiment`` condition ``s``), and gives queries a per-head ``HeadRMSNorm`` whose gain
-sets each head's logit temperature and per-channel scaling.
+``pretrain-experiment`` condition ``s``), and gives queries either a per-head ``HeadRMSNorm`` (DGA)
+or an unpinned pre-norm SiLU + ``HeadRMSNorm`` with ``q_gain > 0`` (canonical TGA, ``q_gate=True``).
 
 During distillation (``frozen=False``):
     k_raw = F.linear(x, k_proj).view(B, T, K, HD)
     z     = pin(k_raw)                     # batch mean/std in train (grad through stats), EMA in eval
     k     = rms_normalize(silu(z - b))     # weightless RMSNorm after SiLU (default b = 0.0)
-    q     = rms_normalize(F.linear(x, q_proj, q_bias).view(B, T, H, HD)) * q_gain
+    q_raw = F.linear(x, q_proj, q_bias).view(B, T, H, HD)
+    q     = rms_normalize(silu(q_raw - b) if q_gate else q_raw) * q_gain
 
 After distillation, ``freeze()`` folds ``(pin_mean, pin_var, b)`` directly into ``(k_proj, k_bias)``:
     k_proj_frozen = k_proj / sqrt(pin_var + eps)
     k_bias_frozen = -pin_mean / sqrt(pin_var + eps) - b
 
-So deployed inference is literally:
-    q = rms_normalize(F.linear(x, q_proj, q_bias)) * q_gain
-    k = rms_normalize(F.silu(F.linear(x, k_proj_frozen, k_bias_frozen)))
-
-with zero runtime basis matrices, zero RoPE, and zero runtime batch/running pin ops.
+So deployed inference has zero runtime basis matrices, zero RoPE, and zero runtime pinning ops.
 """
 
 from __future__ import annotations
