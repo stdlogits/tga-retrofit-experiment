@@ -1,4 +1,4 @@
-"""Unified CLI for the four-stage TGA retrofit pipeline.
+"""Unified CLI for the canonical four-stage TGA retrofit pipeline.
 
     tga-retrofit cache     ...   # Stage 0: build reusable BF16 teacher layer-input cache
     tga-retrofit ica       ...   # Stage 1: fit full-head live-subspace ICA rotation per KV head
@@ -19,7 +19,6 @@ from .cache import (
     DEFAULT_N_EVAL_LAYER,
     DEFAULT_N_TRAIN,
     DEFAULT_SEQ_LEN,
-    DEFAULT_SKIP,
     TeacherCache,
     build_cache,
 )
@@ -27,10 +26,8 @@ from .distill import DEFAULT_BATCH_SIZE, DEFAULT_LR, DEFAULT_STEPS, distill
 from .ica import fit_model_ica
 from .interpret import align_checkpoints, interpret_checkpoint
 from .paths import cache_dir, run_dir
-from .tga import DEFAULT_THRESHOLD
 
 DEFAULT_MODEL = "allenai/olmicro-810m-base"
-BASIS_CHOICES = ("ica", "ica-neg", "skew-ica", "joint-ica", "skew-joint-ica", "native", "rotated", "whitened-random")
 
 
 def _parse_layers(spec: str | None) -> list[int] | None:
@@ -51,14 +48,10 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"Hugging Face model ID (default: {DEFAULT_MODEL})")
     p.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
     p.add_argument("--device", default=None, help="Torch device (default: cuda -> mps -> cpu)")
-    p.add_argument("--dtype", default="auto", help="Compute dtype: auto (bf16 on GPU/MPS), bf16, fp16, fp32")
 
 
 def _add_distill_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--name", default=None, help="Run name (default: derived from basis/threshold/steps)")
-    p.add_argument("--basis", choices=BASIS_CHOICES, default="ica")
-    p.add_argument("--threshold", "-b", type=float, default=DEFAULT_THRESHOLD, help="Pre-SiLU threshold b in sigma units (default: 0.0)")
-    p.add_argument("--no-q-gate", action="store_true", help="Key-only DGA (condition s): disable query SiLU gate and q_gain > 0")
+    p.add_argument("--name", default=None, help="Run name (default: tga_s<steps>)")
     p.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     p.add_argument("--ref-steps", type=int, default=None, help="Fixed reference horizon for 2%% warmup & 75%% 1/sqrt(t) decay (default: --steps)")
     p.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
@@ -74,7 +67,7 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tga-retrofit",
-        description="Retrofit Triply Gated Attention (NoPE + pre-norm Q+K SiLU) into pretrained transformers.",
+        description="Retrofit canonical Triply Gated Attention (NoPE + pre-norm Q+K SiLU) into pretrained transformers.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -83,8 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_cache)
     p_cache.add_argument("--n-calib", type=int, default=DEFAULT_N_CALIB)
     p_cache.add_argument("--n-train", type=int, default=DEFAULT_N_TRAIN)
-    p_cache.add_argument("--skip", type=int, default=DEFAULT_SKIP)
-    p_cache.add_argument("--batch-size", type=int, default=16)
+    p_cache.add_argument("--batch-size", type=int, default=32)
     p_cache.add_argument("--layers", default=None, help="Optional subset of attention layers (e.g. 4,9,14)")
     p_cache.add_argument("--corpus", default="act-dclm.jsonl")
     p_cache.add_argument("--overwrite", action="store_true")
@@ -92,10 +84,6 @@ def build_parser() -> argparse.ArgumentParser:
     # --- ica
     p_ica = sub.add_parser("ica", help="Stage 1: fit full-head live-subspace ICA basis per KV head.")
     _add_common(p_ica)
-    p_ica.add_argument("--rank-tol", type=float, default=1e-4)
-    p_ica.add_argument("--max-iter", type=int, default=400)
-    p_ica.add_argument("--tol", type=float, default=1e-4)
-    p_ica.add_argument("--workers", type=int, default=6)
     p_ica.add_argument("--overwrite", action="store_true")
 
     # --- distill
@@ -120,7 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_distill_args(p_pipe)
     p_pipe.add_argument("--n-calib", type=int, default=DEFAULT_N_CALIB)
     p_pipe.add_argument("--n-train", type=int, default=DEFAULT_N_TRAIN)
-    p_pipe.add_argument("--cache-batch-size", type=int, default=16)
+    p_pipe.add_argument("--cache-batch-size", type=int, default=32)
     p_pipe.add_argument("--layers", default=None)
     p_pipe.add_argument("--n-interpret-docs", type=int, default=64)
     p_pipe.add_argument("--skip-lenses", action="store_true")
@@ -146,9 +134,7 @@ def main(argv: list[str] | None = None) -> None:
             n_calib=args.n_calib,
             n_train=args.n_train,
             seq_len=args.seq_len,
-            skip=args.skip,
             batch_size=args.batch_size,
-            dtype_name=args.dtype,
             device_name=args.device,
             layers=_parse_layers(args.layers),
             corpus_name=args.corpus,
@@ -158,15 +144,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.cmd == "ica":
         cache = TeacherCache(cdir)
-        fit_model_ica(
-            cache,
-            rank_tol=args.rank_tol,
-            max_iter=args.max_iter,
-            tol=args.tol,
-            workers=args.workers,
-            device_name=args.device,
-            overwrite=args.overwrite,
-        )
+        fit_model_ica(cache, device_name=args.device, overwrite=args.overwrite)
         return
 
     if args.cmd == "distill":
@@ -174,9 +152,6 @@ def main(argv: list[str] | None = None) -> None:
         distill(
             cache,
             run_name=args.name,
-            basis=args.basis,
-            threshold=args.threshold,
-            q_gate=not args.no_q_gate,
             steps=args.steps,
             ref_steps=args.ref_steps,
             batch_size=args.batch_size,
@@ -186,7 +161,6 @@ def main(argv: list[str] | None = None) -> None:
             e2e_batch_size=args.e2e_batch_size,
             n_eval_e2e=args.n_eval_e2e,
             n_eval_layer=args.n_eval_layer,
-            dtype_name=args.dtype,
             device_name=args.device,
             seed=args.seed,
         )
@@ -203,7 +177,6 @@ def main(argv: list[str] | None = None) -> None:
             top_units_per_kv=args.top_units,
             top_k_tokens=args.top_k,
             skip_lenses=args.skip_lenses,
-            dtype_name=args.dtype,
             device_name=args.device,
         )
         return
@@ -215,20 +188,15 @@ def main(argv: list[str] | None = None) -> None:
             n_train=args.n_train,
             seq_len=args.seq_len,
             batch_size=args.cache_batch_size,
-            dtype_name=args.dtype,
             device_name=args.device,
             layers=_parse_layers(args.layers),
             overwrite=args.overwrite,
         )
         cache = TeacherCache(cdir)
-        if args.basis in ("ica", "ica-neg"):
-            fit_model_ica(cache, device_name=args.device, overwrite=args.overwrite)
+        fit_model_ica(cache, device_name=args.device, overwrite=args.overwrite)
         ckpt_path = distill(
             cache,
             run_name=args.name,
-            basis=args.basis,
-            threshold=args.threshold,
-            q_gate=not args.no_q_gate,
             steps=args.steps,
             ref_steps=args.ref_steps,
             batch_size=args.batch_size,
@@ -238,7 +206,6 @@ def main(argv: list[str] | None = None) -> None:
             e2e_batch_size=args.e2e_batch_size,
             n_eval_e2e=args.n_eval_e2e,
             n_eval_layer=args.n_eval_layer,
-            dtype_name=args.dtype,
             device_name=args.device,
             seed=args.seed,
         )
@@ -247,7 +214,6 @@ def main(argv: list[str] | None = None) -> None:
             cache,
             n_docs=args.n_interpret_docs,
             skip_lenses=args.skip_lenses,
-            dtype_name=args.dtype,
             device_name=args.device,
         )
         return

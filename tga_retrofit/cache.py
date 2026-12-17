@@ -1,26 +1,29 @@
 """Reusable BF16 teacher layer-input cache for fast ICA fitting and local distillation.
 
-Runs the frozen pretrained model **once** in large batches over ``n_calib + n_train`` DCLM documents
-and writes:
+Runs the frozen pretrained decoder stack **once** (skipping ``lm_head``) in large batches over
+``n_calib + n_train`` DCLM documents and writes:
 
 - ``meta.json``: model ID, layer specs, document split indices, sequence length, dtype;
 - ``docs.pt``: token IDs ``[N_total, T]`` (int32);
 - ``rope.pt``: shared ``position_embeddings`` ``(cos, sin)`` per layer (only ``[1, T, rd]``);
 - ``teacher_qk.pt``: extracted FP32 teacher ``Wq``/``Wk`` weights, biases, and Q/K norm gains;
-- ``x_L<layer>.bin``: raw memmapped ``[N_total, T, D]`` BF16/FP16/FP32 residual inputs entering each
-  target attention layer.
+- ``x_L<layer>.bin``: raw memmapped ``[N_total, T, D]`` BF16 (or FP32 on CPU) residual inputs
+  entering each target attention layer.
 
-Because local distillation trains each attention layer against the frozen teacher's residual stream
-and attention probabilities independently of all other layers, caching ``x`` decouples training from
-running the full 2B+ teacher model every step — turning 1000 local steps from ~15 minutes into
-seconds and making every subsequent experiment (thresholds, bases, optimizers, schedules) reuse the
-same cache.
+CUDA optimizations (4090 / H100):
+- Runs ``adapter.stack`` directly without ``lm_head`` (eliminates the huge vocab projection and
+  multi-GB logit tensor on 150k–250k vocab models).
+- Overlaps GPU forward passes with background memmap writes.
+- Exposes ``load_train_layer_to_gpu`` (chunked pinned DMA at full PCIe bandwidth) and
+  ``PinnedBatchPrefetcher`` (zero-alloc double-buffered pinned host staging + async CUDA copy stream)
+  for Stage 3 distillation.
 """
 
 from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
@@ -28,10 +31,10 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from .adapter import AttnSpec, ModelAdapter, default_device, parse_dtype
+from .adapter import AttnSpec, ModelAdapter, configure_cuda, default_device, default_dtype
 from .paths import cache_dir
 
-# DCLM corpus split defaults matching qk-basis:
+# DCLM corpus split defaults:
 # - first N_CALIB docs: even -> ICA & calibration fit; odd -> held-out eval
 # - next N_TRAIN docs: local distillation training stream
 DEFAULT_SEQ_LEN = 512
@@ -46,11 +49,14 @@ _DTYPE_NAME = {torch.bfloat16: "bfloat16", torch.float16: "float16", torch.float
 _NAME_DTYPE = {v: k for k, v in _DTYPE_NAME.items()}
 
 
+def _np_storage_dtype(dtype: torch.dtype):
+    return np.float32 if dtype == torch.float32 else np.uint16
+
+
 def _open_memmap_storage(path: Path, shape: tuple[int, ...], dtype: torch.dtype, write: bool = False) -> np.memmap:
     """Open a raw binary memmap backed by uint16 (for bf16/fp16) or float32."""
-    np_dt = np.float32 if dtype == torch.float32 else np.uint16
     mode = "w+" if write else "r"
-    return np.memmap(path, dtype=np_dt, mode=mode, shape=shape)
+    return np.memmap(path, dtype=_np_storage_dtype(dtype), mode=mode, shape=shape)
 
 
 def _tensor_from_mm(mm_slice: np.ndarray, dtype: torch.dtype) -> Tensor:
@@ -61,8 +67,7 @@ def _tensor_from_mm(mm_slice: np.ndarray, dtype: torch.dtype) -> Tensor:
     return torch.from_numpy(arr).view(dtype)
 
 
-def _write_tensor_to_mm(mm: np.memmap, start: int, end: int, tensor: Tensor) -> None:
-    cpu = tensor.detach().cpu().contiguous()
+def _write_cpu_tensor_to_mm(mm: np.memmap, start: int, end: int, cpu: Tensor) -> None:
     if cpu.dtype == torch.float32:
         mm[start:end] = cpu.numpy()
     else:
@@ -95,12 +100,19 @@ class TeacherCache:
             self.dir / "rope.pt", weights_only=False
         )
         self._mmaps: dict[int, np.memmap] = {
-            l: _open_memmap_storage(self.dir / f"x_L{l}.bin", (self.n_total, self.seq_len, self.d_model), self.dtype, write=False)
+            l: _open_memmap_storage(
+                self.dir / f"x_L{l}.bin", (self.n_total, self.seq_len, self.d_model), self.dtype, write=False
+            )
             for l in self.att_layers
         }
         self.teacher_weights: dict[int, dict[str, Tensor | None]] = torch.load(
             self.dir / "teacher_qk.pt", weights_only=False
         )
+
+    @property
+    def train_layer_bytes(self) -> int:
+        """Bytes required to hold one attention layer's full training slice in memory."""
+        return self.n_train * self.seq_len * self.d_model * _DTYPE_BYTES[self.dtype]
 
     @property
     def calib_fit_indices(self) -> list[int]:
@@ -121,15 +133,121 @@ class TeacherCache:
         """Load cached layer input ``x`` ``[B, T, D]`` for ``indices``."""
         t = _tensor_from_mm(self._mmaps[layer][indices], self.dtype)
         if device is not None:
-            if device.type == "cuda":
-                t = t.pin_memory().to(device, non_blocking=True)
-            else:
-                t = t.to(device)
+            t = t.to(device, non_blocking=device.type == "cuda")
         return t
+
+    def load_train_layer_to_gpu(
+        self, layer: int, device: torch.device, *, chunk_docs: int = 256
+    ) -> Tensor:
+        """Sequentially stream one layer's full training slice into VRAM using double-buffered pinned DMA."""
+        mm = self._mmaps[layer]
+        gpu = torch.empty((self.n_train, self.seq_len, self.d_model), device=device, dtype=self.dtype)
+        c_docs = min(chunk_docs, self.n_train)
+        raw_dt = torch.float32 if self.dtype == torch.float32 else torch.uint16
+        slots = []
+        for _ in range(2):
+            raw = torch.empty((c_docs, self.seq_len, self.d_model), dtype=raw_dt, pin_memory=True)
+            view = raw if self.dtype == torch.float32 else raw.view(self.dtype)
+            slots.append((raw, raw.numpy(), view))
+        events: list[torch.cuda.Event | None] = [None, None]
+        copy_stream = torch.cuda.Stream(device=device)
+
+        for ci, off in enumerate(range(0, self.n_train, c_docs)):
+            slot_i = ci & 1
+            if events[slot_i] is not None:
+                events[slot_i].synchronize()
+            n = min(c_docs, self.n_train - off)
+            src_start = self.n_calib + off
+            np.copyto(slots[slot_i][1][:n], mm[src_start : src_start + n])
+            with torch.cuda.stream(copy_stream):
+                gpu[off : off + n].copy_(slots[slot_i][2][:n], non_blocking=True)
+                ev = torch.cuda.Event()
+                ev.record(copy_stream)
+                events[slot_i] = ev
+        torch.cuda.current_stream(device).wait_stream(copy_stream)
+        return gpu
 
     def rope_on(self, layer: int, device: torch.device) -> tuple[Tensor | None, Tensor | None]:
         cos, sin = self.rope[layer]
         return (None if cos is None else cos.to(device), None if sin is None else sin.to(device))
+
+
+class PinnedBatchPrefetcher:
+    """Zero-allocation double-buffered pinned host staging + async CUDA copy stream."""
+
+    def __init__(
+        self,
+        cache: TeacherCache,
+        layers: list[int],
+        batch_size: int,
+        device: torch.device,
+    ):
+        self.cache = cache
+        self.layers = layers
+        self.batch_size = batch_size
+        self.device = device
+        self.is_cuda = device.type == "cuda"
+        self.dtype = cache.dtype
+        self._raw_dtype = torch.float32 if self.dtype == torch.float32 else torch.uint16
+        self._pool = ThreadPoolExecutor(max_workers=1)
+        self._copy_stream = torch.cuda.Stream(device=device) if self.is_cuda else None
+
+        # Two reusable staging slots (double buffering -> zero cudaHostAlloc during training)
+        self._slots: list[dict[int, tuple[Tensor, np.ndarray, Tensor]]] = []
+        for _ in range(2):
+            slot: dict[int, tuple[Tensor, np.ndarray, Tensor]] = {}
+            for l in layers:
+                raw = torch.empty(
+                    (batch_size, cache.seq_len, cache.d_model),
+                    dtype=self._raw_dtype,
+                    pin_memory=self.is_cuda,
+                )
+                view = raw if self.dtype == torch.float32 else raw.view(self.dtype)
+                slot[l] = (raw, raw.numpy(), view)
+            self._slots.append(slot)
+        self._slot_idx = 0
+        self._pending: tuple[Future, int] | None = None
+
+    def _gather(self, slot_idx: int, batch_ids: list[int]) -> dict[int, Tensor]:
+        slot = self._slots[slot_idx]
+        idx_arr = np.asarray(batch_ids, dtype=np.int64)
+        n = len(batch_ids)
+        for l in self.layers:
+            _, np_buf, _ = slot[l]
+            np.take(self.cache._mmaps[l], idx_arr, axis=0, out=np_buf[:n])
+        if not self.is_cuda:
+            return {l: slot[l][2][:n].to(self.device) for l in self.layers}
+        assert self._copy_stream is not None
+        with torch.cuda.stream(self._copy_stream):
+            out = {l: slot[l][2][:n].to(self.device, non_blocking=True) for l in self.layers}
+            ev = torch.cuda.Event()
+            ev.record(self._copy_stream)
+        return out, ev
+
+    def submit(self, batch_ids: list[int]) -> None:
+        slot_idx = self._slot_idx
+        self._slot_idx ^= 1
+        self._pending = (self._pool.submit(self._gather, slot_idx, batch_ids), slot_idx)
+
+    def get(self) -> dict[int, Tensor]:
+        assert self._pending is not None
+        fut, _ = self._pending
+        self._pending = None
+        res = fut.result()
+        if not self.is_cuda:
+            return res
+        out, ev = res
+        torch.cuda.current_stream(self.device).wait_event(ev)
+        return out
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+
+    def __enter__(self) -> PinnedBatchPrefetcher:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
 
 def build_cache(
@@ -139,21 +257,21 @@ def build_cache(
     n_train: int = DEFAULT_N_TRAIN,
     seq_len: int = DEFAULT_SEQ_LEN,
     skip: int = DEFAULT_SKIP,
-    batch_size: int = 8,
-    dtype_name: str = "auto",
+    batch_size: int = 32,
     device_name: str | None = None,
     layers: list[int] | None = None,
     corpus_name: str = "act-dclm.jsonl",
     overwrite: bool = False,
     log=print,
 ) -> Path:
-    """Run the frozen teacher model once and populate ``data/cache/<model>_T<seq_len>/``."""
+    """Run the frozen teacher decoder stack once and populate ``data/cache/<model>_T<seq_len>/``."""
     from neuron_lens.corpus import lens_docs
     from neuron_lens.paths import CORPUS_DIR
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = torch.device(device_name) if device_name else default_device()
-    dtype = parse_dtype(dtype_name, device)
+    configure_cuda(device)
+    dtype = default_dtype(device)
     out = cache_dir(model_id, seq_len)
     n_total = n_calib + n_train
 
@@ -179,7 +297,7 @@ def build_cache(
     gb_total = bytes_per_layer * len(adapter.att_layers) / (1024 ** 3)
     log(
         f"caching {len(adapter.att_layers)} attention layers {adapter.att_layers} "
-        f"({n_total} docs x {seq_len} x {d_model}, {gb_total:.2f} GB in {_DTYPE_NAME[dtype]}) ..."
+        f"({n_total} docs x {seq_len} x {d_model}, {gb_total:.2f} GB in {_DTYPE_NAME[dtype]}, B={batch_size}) ..."
     )
 
     mmaps = {
@@ -187,11 +305,11 @@ def build_cache(
         for l in adapter.att_layers
     }
     rope_saved: dict[int, tuple[Tensor | None, Tensor | None]] = {}
-    cursor = [0, 0]
+    batch_captured: dict[int, Tensor] = {}
 
     def _on_input(layer: int, x: Tensor, pe) -> None:
-        s, e = cursor
-        _write_tensor_to_mm(mmaps[layer], s, e, x.to(dtype))
+        # Stay on GPU inside hook (no mid-forward host sync!)
+        batch_captured[layer] = x.detach().to(dtype)
         if layer not in rope_saved:
             if pe is None:
                 rope_saved[layer] = (None, None)
@@ -201,21 +319,44 @@ def build_cache(
                 if rd == 0:
                     rope_saved[layer] = (None, None)
                 else:
-                    # Keep [1, T, rd] in FP32 so teacher RoPE is exact across any batch size
                     c = cos[:1, :, :rd].detach().float().cpu().clone()
                     sn = sin[:1, :, :rd].detach().float().cpu().clone()
                     rope_saved[layer] = (c, sn)
 
+    def _write_batch(cpu_tensors: dict[int, Tensor], start: int, end: int) -> None:
+        for l, t in cpu_tensors.items():
+            _write_cpu_tensor_to_mm(mmaps[l], start, end, t)
+
+    # Prefer running the base decoder stack directly to skip lm_head & vocab logits
+    use_stack = True
     t_pass = time.time()
-    with adapter.capture_inputs(_on_input), torch.no_grad():
+    writer_fut: Future | None = None
+    with ThreadPoolExecutor(max_workers=1) as writer, adapter.capture_inputs(_on_input), torch.inference_mode():
         for start in range(0, n_total, batch_size):
             end = min(n_total, start + batch_size)
-            cursor[0], cursor[1] = start, end
-            ids = docs[start:end].to(device=device, dtype=torch.long)
-            lm(input_ids=ids, use_cache=False)
-            if start == 0 or end == n_total or (start // batch_size) % 32 == 0:
+            batch_captured.clear()
+            ids = docs[start:end].to(device=device, dtype=torch.long, non_blocking=device.type == "cuda")
+            if use_stack:
+                try:
+                    adapter.stack(input_ids=ids, use_cache=False)
+                except TypeError:
+                    use_stack = False
+                    batch_captured.clear()
+                    lm(input_ids=ids, use_cache=False)
+            else:
+                lm(input_ids=ids, use_cache=False)
+
+            # Copy all captured layer tensors to CPU once per batch, then write asynchronously
+            cpu_batch = {l: t.cpu().contiguous() for l, t in batch_captured.items()}
+            if writer_fut is not None:
+                writer_fut.result()
+            writer_fut = writer.submit(_write_batch, cpu_batch, start, end)
+
+            if start == 0 or end == n_total or (start // batch_size) % 16 == 0:
                 dt = max(time.time() - t_pass, 1e-6)
                 log(f"  cached {end}/{n_total} docs ({end / dt:.1f} docs/s, {dt:.1f}s)")
+        if writer_fut is not None:
+            writer_fut.result()
 
     for mm in mmaps.values():
         mm.flush()

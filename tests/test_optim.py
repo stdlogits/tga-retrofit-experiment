@@ -37,7 +37,7 @@ def test_normuonh_zero_lr_exact_identity():
     assert torch.equal(w.detach(), orig)
 
 
-def test_nadam_converges_on_quadratic():
+def test_nadam_converges_on_quadratic_and_clamps():
     torch.manual_seed(2)
     target = torch.randn(4, 16)
     p = nn.Parameter(torch.zeros_like(target))
@@ -48,6 +48,13 @@ def test_nadam_converges_on_quadratic():
         loss.backward()
         opt.step()
     assert (p - target).pow(2).mean().item() < 1e-4
+
+    # Verify fused positivity projection
+    q = nn.Parameter(torch.linspace(-2.0, 2.0, 16))
+    opt_pos = NAdam([{"params": [q], "lr": 1e-2, "min_val": 1e-4}], lr=1e-2)
+    q.grad = torch.ones_like(q) * 10.0
+    opt_pos.step()
+    assert (q.detach() >= 1e-4 - 1e-8).all()
 
 
 def test_wsd_rsqrt_schedule():

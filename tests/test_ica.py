@@ -1,11 +1,10 @@
+import pytest
 import torch
 
 from tga_retrofit.ica import (
     best_cos,
+    fastica_whitened_batch,
     fit_ica_subspace,
-    fit_joint_ica_subspace,
-    fit_skew_ica_subspace,
-    make_control_basis,
     moments,
     random_orthogonal,
 )
@@ -14,7 +13,6 @@ from tga_retrofit.ica import (
 def test_ica_exact_inverse_full_and_rank_deficient():
     torch.manual_seed(0)
     n, d = 4096, 32
-    # 27 super-Gaussian independent sources + 5 exact constant directions
     s_live = torch.distributions.Exponential(1.0).sample((n, 27))
     s_live = s_live - s_live.mean(0)
     s_dead = torch.ones(n, 5) * 3.14
@@ -28,7 +26,6 @@ def test_ica_exact_inverse_full_and_rank_deficient():
     eye_err = (W @ Winv - torch.eye(d, dtype=torch.float64)).abs().max().item()
     assert eye_err < 1e-11, f"W @ Winv error {eye_err}"
 
-    # Verify live components recovered true skewed sources and oriented positively
     y = (X - res["mu"]) @ W.T
     y_oriented = y * res["s"][None, :]
     _, skew = moments(y_oriented[:, :27])
@@ -37,36 +34,29 @@ def test_ica_exact_inverse_full_and_rank_deficient():
     assert rec_cos.median().item() > 0.99, f"Expected near-exact source recovery, got {rec_cos.median().item()}"
 
 
-def test_control_bases_invertible():
-    torch.manual_seed(1)
-    X = torch.randn(512, 16, dtype=torch.float64)
-    ica_entry = fit_ica_subspace(X, seed=0)
-    for kind in ("ica", "ica-neg", "native", "rotated", "whitened-random"):
-        b = make_control_basis(X, kind, ica_entry=ica_entry, seed=3)
-        err = (b["W"] @ b["Winv"] - torch.eye(16, dtype=torch.float64)).abs().max().item()
-        assert err < 1e-11, f"{kind} inverse error {err}"
-    neg = make_control_basis(X, "ica-neg", ica_entry=ica_entry)
-    assert torch.equal(neg["s"], -ica_entry["s"])
-
-
-def test_skew_and_joint_ica_exact_inverse():
-    torch.manual_seed(2)
-    n, d = 1024, 16
-    s_live = torch.distributions.Exponential(1.0).sample((n, 13))
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_batched_fastica_matches_exact_orthogonality_and_recovery():
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    n, d = 4096, 32
+    s_live = torch.distributions.Exponential(1.0).sample((n, 27))
     s_live = s_live - s_live.mean(0)
-    S = torch.cat([s_live, torch.ones(n, 3)], dim=1).double()
-    A = random_orthogonal(d, seed=9)
-    K = S @ A.T
-    Q = torch.randn(2 * n, d, dtype=torch.float64)
+    S = torch.cat([s_live, torch.ones(n, 5) * 2.0], dim=1).double()
+    A_true = random_orthogonal(d, seed=13)
+    X = S @ A_true.T
 
-    sk = fit_skew_ica_subspace(K, seed=0, steps=40)
-    assert sk["rank"] == 13
-    assert (sk["W"] @ sk["Winv"] - torch.eye(d, dtype=torch.float64)).abs().max().item() < 1e-11
+    res = fit_ica_subspace(X, seed=0, rank_tol=1e-4, ica_device=dev)
+    assert res["rank"] == 27
+    eye_err = (res["W"] @ res["Winv"] - torch.eye(d, dtype=torch.float64)).abs().max().item()
+    assert eye_err < 1e-11, f"CUDA W @ Winv error {eye_err}"
+    rec_cos = best_cos(res["Winv"][:, :27], A_true[:, :27])
+    assert rec_cos.median().item() > 0.99
 
-    jt = fit_joint_ica_subspace(Q, K, mode="joint", seed=0, steps=40)
-    assert jt["rank"] == 13
-    assert (jt["W"] @ jt["Winv"] - torch.eye(d, dtype=torch.float64)).abs().max().item() < 1e-11
-
-    sj = fit_joint_ica_subspace(Q, K, mode="skew-joint", seed=0, steps=40)
-    assert sj["rank"] == 13
-    assert (sj["W"] @ sj["Winv"] - torch.eye(d, dtype=torch.float64)).abs().max().item() < 1e-11
+    # Batched check across 4 simultaneous problems
+    Z = torch.randn(4, 2048, 16, device=dev, dtype=torch.float32)
+    Z = Z - Z.mean(dim=1, keepdim=True)
+    R_b, iters = fastica_whitened_batch(Z, [0, 1, 2, 3], max_iter=100)
+    assert R_b.shape == (4, 16, 16)
+    orth_err = (R_b @ R_b.mT - torch.eye(16, device=dev, dtype=torch.float64)).abs().max().item()
+    assert orth_err < 1e-11
+    assert len(iters) == 4

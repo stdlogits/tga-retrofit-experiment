@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "tga-retrofit-experiment"
 version = "0.1.0"
-description = "Retrofitting Triply Gated Attention (NoPE + pre-norm Q+K SiLU) into pretrained transformers via ICA rotation, local distillation, and lens interpretation."
+description = "Retrofitting canonical Triply Gated Attention (NoPE + pre-norm Q+K SiLU) into pretrained transformers via ICA rotation, CUDA Flash-KL distillation, and lens interpretation."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -16,8 +16,6 @@ dependencies = [
     "neuron-lens>=0.1",
     "numpy",
     "pyarrow",
-    "scikit-learn",
-    "scipy",
     "torch",
     "transformers>=5",
 ]

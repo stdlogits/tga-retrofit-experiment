@@ -1,15 +1,16 @@
 # Findings
 
-Measured results for retrofitting **Triply Gated Attention (TGA)** (default, condition `S`: NoPE + unpinned pre-norm
-query SiLU with `q_gain > 0` + pinned pre-norm key SiLU) and key-only **Doubly Gated Attention (DGA)** (`--no-q-gate`,
-condition `s`) into pretrained transformers.
+Measured results for retrofitting **Triply Gated Attention (TGA)** (canonical condition `S`: NoPE + unpinned pre-norm
+query SiLU with `q_gain > 0` + pinned pre-norm key SiLU) into pretrained transformers.
 
-Section 1 records the exploratory post-norm baseline carried over from neuron-lens's `qk-basis` exploration
-(`data/summary/baseline_qwen3.5-2b_*.{md,json}`), which established the viability of key-gate retrofitting and the
-design constraints (ICA initialization, pinned operating point, local distillation, NoPE). Sections 2–5 develop and
-ratify the standardized pre-norm key-SiLU (`s`, `b = 0.0`) pipeline; Section 6 develops and ratifies canonical TGA
-(`S`, unpinned Q + `q_gain > 0` + pinned K, `lr = 0.03`) as the default architecture; Section 7 ablates Stage 1 basis
-alternatives across both architectures and models.
+Sections 1–7 preserve the full empirical progression and ablations that led to the final recipe: Section 1 records the
+exploratory post-norm baseline; Sections 2–5 develop and ratify pre-norm key-SiLU (`b = 0.0`, `NorMuonH` + `NAdam`,
+WSD+`rsqrt`); Section 6 develops and ratifies canonical TGA (`S`, unpinned Q + `q_gain > 0` + pinned K, `lr = 0.03`);
+Section 7 ablates Stage 1 basis alternatives across both models and confirms standard `logcosh` FastICA as the default.
+After ratification, rejected options (key-only DGA, non-zero thresholds, and alternative basis ablations) and
+intermediate sweep logs were pruned from the codebase and `data/summary/`, leaving only the canonical TGA pipeline and
+canonical summaries (`data/summary/ica_*.md`, `distill_*_tga_s*.md`, `cards_*_tga_s*.md`). Section 8 synthesizes the
+ratified technique, CUDA optimization benchmarks, and open questions.
 
 ---
 
@@ -415,7 +416,7 @@ Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmi
    - **Global positive drift toward linear:** median pre-SiLU `mean/std` drifts to `+0.95σ` (`q_rate` median `0.84`, `pos-tok PR` rises `13.6% → 24.3%`, e.g. `L4 kv0 c84` at `rate = 0.94`, `L14 kv1 c62` at `rate = 0.98`), trading away much of TGA's query sparsity.
    - **SiLU negative-lobe sign-flip escape on repulsive queries:** under `q_gain > 0`, a small subset of repulsive channels (`L4 kv0 c21` `qg = +23.36`, `L9 kv0 c117` `qg = +13.41`) shift `q_pre` to `-0.64 ± 0.28` (`rate = 0.01`) so 99% of tokens sit in SiLU's `(-0.278, 0)` negative trough, then multiply by `q_gain = +13..+23` to synthesize a full-strength negative query (`q_eff rms = 4.2`) while staying strictly `q_gain > 0`.
 4. **Pinning `k` remains mandatory under TGA:** leaving both `k` and `q` unpinned triggers a total softmax shift escape (`K` median `mean/std = +3.11σ`, `rate = 1.000`, `key PR = 60–76`, `k_kurt = 0.48`, dragging `Q` to `+1.87σ`, `rate = 0.980`, `q_gain` median `7.39` / max `61.50`, `layer KL = 0.0146`, `e2e KL = 0.0008`), because softmax's shift invariance on keys holds for any query gate.
-5. **Ratified as the default architecture (with key-only DGA as `--no-q-gate`):** direct key audits on both models confirm canonical TGA has **0.00% escaped keys** — with *lower* key negative-lobe energy (`7.4%` vs. `8.6%` Olmicro; `6.8%` vs. `8.7%` Qwen3.5-2B) and half as many negatively-skewed keys on Qwen (`9.1%` vs. `19.7%`) — while turning `95–98%` of queries from two-sided near-Gaussian (`q_kurt ≈ 0.2`) into clean one-sided units (`99%` positive energy, higher `cos(k, q)` and top-10 retention on both models) at the exact same `lr = 0.03` optimum. **Unpinned `q` (`q_gain > 0`) + pinned `k` (`b = 0.0`, `lr = 0.03`) is therefore ratified as the default architecture (`tga-retrofit`)**, and the intermediate dials (`--no-pin-q`, `--positive-q-gain`) are removed.
+5. **Ratified as the single canonical architecture:** direct key audits on both models confirm canonical TGA has **0.00% escaped keys** — with *lower* key negative-lobe energy (`7.4%` vs. `8.6%` Olmicro; `6.8%` vs. `8.7%` Qwen3.5-2B) and half as many negatively-skewed keys on Qwen (`9.1%` vs. `19.7%`) — while turning `95–98%` of queries from two-sided near-Gaussian (`q_kurt ≈ 0.2`) into clean one-sided units (`99%` positive energy, higher `cos(k, q)` and top-10 retention on both models) at the exact same `lr = 0.03` optimum (`data/summary/cards_olmicro-810m-base_tga_s4000.md`). **Unpinned `q` (`q_gain > 0`) + pinned `k` (`b = 0.0`, `lr = 0.03`) is therefore ratified as the sole architecture in `tga-retrofit`**, and the intermediate dials (`--no-pin-q`, `--positive-q-gain`, `--no-q-gate`, `--threshold`) are removed.
 
 ---
 
@@ -486,17 +487,43 @@ Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmi
 | Qwen TGA canon `skew-joint` (`2k`) | **0.654 / .126** | **0.0761** | 0.0108 (**+0.0074**) | 31–35 | 3.08 (11.9%) | 1.26 (2.3%) | **0/12** | 0.462 / 0.479 | **0.443** / 0.450 |
 
 - **Canonical TGA (`unpinned Q + q_gain > 0`) transfers cleanly to Qwen3.5-2B:** in half the steps (`2k` vs. `4k`), it eliminates all `12 / 12` twin-key pairs (`12/12 → 0/12`), lifts top-10 init retention 4–6× (`ki 0.098 → 0.411`, `qi 0.084 → 0.555`), keeps `q_negE` escapes down to just `2.1%`, and cuts e2e KL from `0.0136 → 0.0107` (`+0.0101 → +0.0076` Δloss).
-- **Decision on Stage 1 default — keep standard `ica` (`logcosh` FastICA) as default:** `joint-ica` outperforms `skew-joint-ica` on Qwen (`k_kurt 3.38` vs. `3.08`, highest `q_kurt = 1.38`, `ki = 0.489`, crisp pairs such as `L15 kv0 c79` *eligible/qualified ← young/teenager/novice* and `c81` *here/blog ← our/我们的*), while `skew-joint-ica` slashes untrained Qwen TGA init KL nearly in half (`1.122 → 0.654`). Still, balanced Q+K weighting dilutes Qwen's super-heavy-tailed `L3`/`L23` keys (`split-half 0.65/0.75 → 0.33–0.44`), and after `2k` steps final KL ties across all three (`0.0761–0.0767`) while standard `ica` finishes with the sharpest keys (`k_kurt 3.67`, `key PR 28–34`) and highest `cos(q, init)` (`0.575`). All alternative bases remain available via `--basis`.
+- **Decision on Stage 1 default — ratify standard `ica` (`logcosh` FastICA) as the sole Stage 1 basis:** `joint-ica` outperforms `skew-joint-ica` on Qwen (`k_kurt 3.38` vs. `3.08`, highest `q_kurt = 1.38`, `ki = 0.489`, crisp pairs such as `L15 kv0 c79` *eligible/qualified ← young/teenager/novice* and `c81` *here/blog ← our/我们的*), while `skew-joint-ica` slashes untrained Qwen TGA init KL nearly in half (`1.122 → 0.654`). Still, balanced Q+K weighting dilutes Qwen's super-heavy-tailed `L3`/`L23` keys (`split-half 0.65/0.75 → 0.33–0.44`), and after `2k` steps final KL ties across all three (`0.0761–0.0767`) while standard `ica` finishes with the sharpest keys (`k_kurt 3.67`, `key PR 28–34`) and highest `cos(q, init)` (`0.575`, `data/summary/cards_qwen3.5-2b_tga_s2000.md`). The alternative `--basis` ablations are therefore retired from the release codebase.
 
 ---
 
 ## 8. Synthesis and parked next steps
 
-### Current ratified retrofitting technique (`tga-retrofit`)
+### Final ratified retrofitting technique (`tga-retrofit`)
 
-- **Stage 1 (Basis):** full-head live-subspace `logcosh` FastICA (`--basis ica`, skew-oriented, exact invertible nullspace completion).
-- **Stage 2+3 (Distillation):** ICA absorbed into `W_q`/`W_k`, RoPE removed (NoPE), **canonical TGA (default, condition `S`)**: pinned pre-norm key SiLU at **`b = 0.0`** (`k = rms_normalize(silu(pin(W_k x)))`) + unpinned pre-norm query SiLU (`q = rms_normalize(silu(W_q x)) * q_gain`) with **`q_gain > 0`** projected after every step (pass `--no-q-gate` for key-only DGA, condition `s`). Trained locally on forward attention KL `KL(A_T || A_S)` with `NorMuonH` (Hyperball on `W_q`, `W_k`) + `NAdam` (on `q_gain`), **`lr = 0.03`**, `B = 16`, unclipped, under `pretrain-experiment`'s WSD+`rsqrt` schedule (`2%` warmup and `1/sqrt(t)` decay past `75%` of `--ref-steps`, plus `25%` `1 - sqrt(u)` cooldown to 0).
-- **Export (`freeze()`):** folds key `(pin_mean, pin_var, b)` into `(k_proj_frozen, k_bias_frozen)` with zero loss to 4 decimal places, leaving pure condition-`S` inference with no extra basis matrices or runtime pinning ops.
+- **Stage 0 (Cache):** single batched BF16 forward pass of the frozen base decoder stack (skipping `lm_head`) writes
+  memmapped attention-layer inputs `x`, RoPE tables, and extracted teacher `W_q`/`W_k` weights.
+- **Stage 1 (Basis):** full-head live-subspace `logcosh` FastICA (skew-oriented, exact invertible nullspace completion).
+- **Stage 2+3 (Distillation):** ICA absorbed into `W_q`/`W_k`, RoPE removed (NoPE), **canonical TGA (condition `S`)**:
+  pinned pre-norm key SiLU (`k = rms_normalize(silu(pin(W_k x)))`) + unpinned pre-norm query SiLU
+  (`q = rms_normalize(silu(W_q x)) * q_gain`) with **`q_gain >= 1e-4`** projected inside the optimizer step. Trained
+  locally on forward attention KL `KL(A_T || A_S)` with `NorMuonH` (Hyperball on `W_q`, `W_k`) + `NAdam` (on `q_gain`),
+  **`lr = 0.03`**, `B = 16`, unclipped, under `pretrain-experiment`'s WSD+`rsqrt` schedule (`2%` warmup and `1/sqrt(t)`
+  decay past `75%` of `--ref-steps`, plus `25%` `1 - sqrt(u)` cooldown to 0).
+- **Export (`freeze()`):** folds key `(pin_mean, pin_var)` into `(k_proj_frozen, k_bias_frozen)` with zero loss to 4
+  decimal places, leaving pure condition-`S` inference with no extra basis matrices or runtime pinning ops.
+
+### CUDA optimization benchmarks (RTX 4090, SM 8.9)
+
+Replacing dense eager teacher/student `[B, H, T, T]` attention KL with a Triton fused causal Flash-Attention-KL
+forward+backward kernel (`tga_retrofit/kernels.py`), batching Stage 1 FastICA with IEEE-FP32 projections + exact FP64
+orthogonalization and active-head compaction, compiling static-shape in-place `NorMuonH` + batched `NAdam` with shared
+cross-layer QK prep, and grouping layers into VRAM-resident slices (all layers at once on H100 80 GB, greedy
+VRAM-resident groups on 4090 24 GB) preserves exact convergence parity (`Olmicro 2k`: `0.0044` e2e KL vs. `0.0045`
+reference; `Qwen3.5-2B 2k`: `0.0107` pinned / `0.0108` frozen vs. `0.0107` reference) while accelerating every stage:
+
+| stage / workload (RTX 4090, `B = 16`, `T = 512`) | before | after | speedup |
+|---|---:|---:|---:|
+| Stage 1 ICA — Olmicro-810M (24 KV heads × 2 splits) | ~117 s | **13.8 s** | **~8.5×** |
+| Stage 1 ICA — Qwen3.5-2B (12 KV heads × 2 splits) | ~51 s | **20.7 s** | **~2.5×** |
+| Attention KL fwd+bwd (1 layer, `HD=128` Olmicro) | ~7.4 ms | **1.13 ms** | **~6.5×** |
+| Attention KL fwd+bwd (1 layer, `HD=256` Qwen3.5-2B) | ~5.9 ms | **1.35 ms** | **~4.4×** |
+| Stage 3 steady-state step — Olmicro-810M (3 attn layers) | 30.9 ms/step | **10.8 ms/step** | **~2.9×** |
+| Stage 3 steady-state step — Qwen3.5-2B (6 attn layers) | 77.7 ms *(328 ms cold)* | **33.0 ms/step** | **2.4× *(10× cold)*** |
 
 ### Cross-run comparison (full head gated under NoPE)
 

@@ -1,22 +1,24 @@
-"""Stage 1 — ICA rotation basis fitting for attention keys.
+"""Stage 1 — Canonical live-subspace ``logcosh`` FastICA basis fitting for attention keys.
 
-For every target attention layer and KV head, fits symmetric logcosh FastICA on the full ``head_dim``
-keys in the live covariance subspace (eigenvalues above ``rank_tol * max_eig``) and completes any
-constant nullspace directions orthogonally so the resulting ``W`` and ``Winv`` are always exact
-inverses (``W @ Winv = I`` to machine precision, never singular even when rotary dims are rank-deficient).
+For every target attention layer and KV head, fits symmetric ``logcosh`` FastICA on the full
+``head_dim`` keys in the live covariance subspace (eigenvalues above ``rank_tol * max_eig``) and
+completes any constant nullspace directions orthogonally so ``W @ Winv = I`` to machine precision
+(``< 1e-12``), even when rotary dims are rank-deficient.
 
-Performance:
-- Reads directly from ``TeacherCache`` (no full LM forward pass needed!).
-- Runs batched symmetric logcosh FastICA in PyTorch FP64 (on CUDA when available, or parallel CPU
-  threads via ``ThreadPoolExecutor`` on Apple silicon / CPU) — ~10-30x faster than serial sklearn
-  FastICA while maintaining exact FP64 orthogonality.
-- Computes held-out excess kurtosis, |skew|, and split-half stability ``|cos|`` against a whitened
-  random null, and saves compact basis tensors (~5 MB for Qwen3.5-2B).
+CUDA performance (4090 / H100):
+- Batches all heads sharing the same live rank (including even/odd split-half fits) into a single
+  3D ``torch.bmm`` FastICA solve on GPU.
+- Runs the heavy ``[M, N, r] @ [M, r, r]`` matmuls and ``tanh`` in IEEE FP32 (with TF32 disabled
+  during FastICA so ``tol = 1e-4`` converges cleanly without 10-bit mantissa jitter — ~60x faster
+  than FP64 on RTX 4090!) while keeping covariance, PCA whitening, and symmetric orthogonalization
+  exact in FP64.
+- Polls convergence every 10 iterations to eliminate per-iteration host-device syncs.
 """
 
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -24,9 +26,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from .adapter import TeacherAttention, default_device
+from .adapter import TeacherAttention, configure_cuda, default_device
 from .cache import TeacherCache
 from .paths import SUMMARY, ica_path, model_stem
+
+_CHECK_EVERY = 10
 
 
 def moments(y: Tensor) -> tuple[Tensor, Tensor]:
@@ -54,11 +58,67 @@ def best_cos(A: Tensor, B: Tensor) -> Tensor:
 
 
 def _sym_decorrelate(W: Tensor) -> Tensor:
-    """Symmetric orthogonalization ``(W W^T)^{-1/2} W`` in FP64."""
-    gram = W @ W.T
+    """Symmetric orthogonalization ``(W W^T)^{-1/2} W`` (supports ``[r, r]`` or ``[M, r, r]``)."""
+    gram = W @ W.mT
     eigvals, eigvecs = torch.linalg.eigh(gram)
     inv_sqrt = eigvals.clamp_min(1e-30).rsqrt()
-    return (eigvecs * inv_sqrt[None, :]) @ eigvecs.T @ W
+    return (eigvecs * inv_sqrt.unsqueeze(-2)) @ eigvecs.mT @ W
+
+
+def fastica_whitened_batch(
+    Z_batch: Tensor,
+    seeds: list[int],
+    *,
+    max_iter: int = 400,
+    tol: float = 1e-4,
+) -> tuple[Tensor, list[int]]:
+    """Batched symmetric ``logcosh`` FastICA on pre-whitened ``Z_batch`` ``[M, N, r]`` on CUDA.
+
+    Runs the heavy ``[M, N, r]`` projections in true IEEE FP32 (TF32 disabled, ~60x faster than
+    FP64 on RTX 4090) while keeping ``R``, ``gZ - gp * R``, and symmetric decorrelation exact in
+    FP64 (avoiding ``cond(W)^2`` precision loss in ``W @ W^T``). Compacts out converged heads so
+    only active heads pay for ``eigh``.
+    """
+    m, n, r = Z_batch.shape
+    dev = Z_batch.device
+    inv_n = 1.0 / n
+    Zf = Z_batch.to(device=dev, dtype=torch.float32).contiguous()
+    R = torch.stack([random_orthogonal(r, s, dtype=torch.float64) for s in seeds]).to(dev)
+
+    active_idx = torch.arange(m, device=dev, dtype=torch.long)
+    iters = torch.full((m,), max_iter, device=dev, dtype=torch.int32)
+
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for it in range(1, max_iter + 1):
+            Z_act = Zf.index_select(0, active_idx)
+            R_act = R.index_select(0, active_idx)
+            Y = torch.bmm(Z_act, R_act.float().mT)               # [M_act, N, r] fp32
+            g = torch.tanh(Y)
+            gp = (1.0 - g.square()).mean(dim=1).double()          # [M_act, r] fp64
+            gZ = torch.bmm(g.mT, Z_act).double() * inv_n          # [M_act, r, r] fp64
+            R_new = _sym_decorrelate(gZ - gp.unsqueeze(-1) * R_act)
+            lim = (1.0 - (R_new * R_act).sum(dim=2).abs()).amax(dim=1)
+            R.index_copy_(0, active_idx, R_new)
+            done = lim < tol
+            if it % _CHECK_EVERY == 0 or it == max_iter:
+                if done.any().item():
+                    done_idx = active_idx[done]
+                    iters.index_fill_(0, done_idx, it)
+                    active_idx = active_idx[~done]
+                    if active_idx.numel() == 0:
+                        break
+            else:
+                # Record exact convergence step without syncing every iter
+                iters.index_put_(
+                    (active_idx,),
+                    torch.where(done, torch.minimum(iters.index_select(0, active_idx), torch.tensor(it, device=dev, dtype=torch.int32)), iters.index_select(0, active_idx)),
+                )
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+    return R, iters.cpu().tolist()
 
 
 def fastica_whitened(
@@ -69,13 +129,11 @@ def fastica_whitened(
     tol: float = 1e-4,
     accel_device: torch.device | None = None,
 ) -> tuple[Tensor, int]:
-    """Symmetric logcosh FastICA on pre-whitened data ``Z`` ``[N, r]`` (FP64).
+    """Symmetric ``logcosh`` FastICA on pre-whitened data ``Z`` ``[N, r]`` (FP64)."""
+    if Z.is_cuda:
+        R_b, iters = fastica_whitened_batch(Z.unsqueeze(0), [seed], max_iter=max_iter, tol=tol)
+        return R_b[0], iters[0]
 
-    When ``accel_device`` is MPS (which lacks FP64), offloads the heavy ``[N, r] @ [r, r]``
-    ``tanh`` matmuls to MPS in FP32 while keeping symmetric decorrelation exact in FP64 on CPU
-    (~5x faster with identical recovery and machine-precision orthogonality). On CUDA everything
-    runs natively in FP64.
-    """
     n, r = Z.shape
     inv_n = 1.0 / n
     it = 0
@@ -97,11 +155,10 @@ def fastica_whitened(
 
     R = random_orthogonal(r, seed, dtype=torch.float64).to(Z.device)
     for it in range(1, max_iter + 1):
-        Y = Z @ R.T  # [N, r]
+        Y = Z @ R.T
         g = torch.tanh(Y)
-        gp = (1.0 - g.square()).mean(dim=0)  # [r]
-        R_new = (g.T @ Z) * inv_n - gp[:, None] * R
-        R_new = _sym_decorrelate(R_new)
+        gp = (1.0 - g.square()).mean(dim=0)
+        R_new = _sym_decorrelate((g.T @ Z) * inv_n - gp[:, None] * R)
         lim = (1.0 - (R_new * R).sum(dim=1).abs()).max().item()
         R = R_new
         if lim < tol:
@@ -109,63 +166,58 @@ def fastica_whitened(
     return R, it
 
 
-def fit_ica_subspace(
-    X: Tensor,
-    *,
-    seed: int = 0,
-    rank_tol: float = 1e-4,
-    max_iter: int = 400,
-    tol: float = 1e-4,
-    ica_device: torch.device | None = None,
-) -> dict[str, Tensor | int]:
-    """Fit exact-inverse live-subspace FastICA on rows of ``X`` ``[N, d]`` (FP64).
-
-    Returns a dict with:
-    - ``W`` ``[d, d]``: unmixing matrix (``y = (x - mu) @ W.T``)
-    - ``Winv`` ``[d, d]``: exact inverse mixing matrix (``W @ Winv = I``)
-    - ``mu`` ``[d]``: empirical mean of ``X``
-    - ``tau`` ``[d]``: per-component std of ``(X - mu) @ W.T`` (1.0 for dead components)
-    - ``s`` ``[d]``: skew-orientation signs in ``{-1, +1}`` (+1 for dead components)
-    - ``rank``: number of live covariance directions
-    - ``n_iter``: FastICA iterations taken
-    """
-    # Covariance & PCA run in FP64 on CUDA or CPU; MPS accelerates the big FastICA matmuls
-    fp64_dev = ica_device if (ica_device is not None and ica_device.type == "cuda") else torch.device("cpu")
-    accel_dev = ica_device if (ica_device is not None and ica_device.type == "mps") else None
+def _pca_whiten(X: Tensor, rank_tol: float, fp64_dev: torch.device) -> dict[str, Tensor | int]:
+    """Center ``X`` ``[N, d]`` and decompose live covariance subspace in FP64."""
     Xd = X.double().to(fp64_dev)
     n, d = Xd.shape
     mu = Xd.mean(dim=0)
     Xc = Xd - mu
     cov = (Xc.T @ Xc) / max(n - 1, 1)
     eigvals, eigvecs = torch.linalg.eigh(cov)
-    # Sort descending
     eigvals = eigvals.flip(0)
     eigvecs = eigvecs.flip(1)
 
     max_eig = eigvals[0].clamp_min(1e-30)
-    rank = int((eigvals > rank_tol * max_eig).sum().item())
-    rank = max(1, min(d, rank))
+    rank = max(1, min(d, int((eigvals > rank_tol * max_eig).sum().item())))
 
-    U_live = eigvecs[:, :rank]  # [d, r]
+    U_live = eigvecs[:, :rank]
     e_live = eigvals[:rank].clamp_min(1e-30)
     inv_sqrt = e_live.rsqrt()
     sqrt_e = e_live.sqrt()
+    Z = (Xc @ U_live) * inv_sqrt[None, :]
+    U_dead = eigvecs[:, rank:] if rank < d else None
+    return {
+        "Xc": Xc,
+        "mu": mu,
+        "U_live": U_live,
+        "U_dead": U_dead,
+        "inv_sqrt": inv_sqrt,
+        "sqrt_e": sqrt_e,
+        "Z": Z,
+        "rank": rank,
+        "d": d,
+    }
 
-    Z = (Xc @ U_live) * inv_sqrt[None, :]  # [N, r], unit covariance
-    R, n_iter = fastica_whitened(Z, seed=seed, max_iter=max_iter, tol=tol, accel_device=accel_dev)
 
-    W_live = (R * inv_sqrt[None, :]) @ U_live.T  # [r, d]
-    A_live = (U_live * sqrt_e[None, :]) @ R.T    # [d, r]
+def _finalize_basis(pca: dict[str, Tensor | int], R: Tensor, n_iter: int) -> dict[str, Tensor | int]:
+    """Assemble exact-inverse ``(W, Winv, mu, tau, s)`` from PCA whitening and FastICA ``R``."""
+    rank = int(pca["rank"])
+    d = int(pca["d"])
+    U_live = pca["U_live"]
+    inv_sqrt = pca["inv_sqrt"]
+    sqrt_e = pca["sqrt_e"]
 
+    W_live = (R * inv_sqrt[None, :]) @ U_live.T
+    A_live = (U_live * sqrt_e[None, :]) @ R.T
     if rank < d:
-        U_dead = eigvecs[:, rank:]  # [d, d - r], orthonormal and orthogonal to U_live
+        U_dead = pca["U_dead"]
         W = torch.cat((W_live, U_dead.T), dim=0)
         Winv = torch.cat((A_live, U_dead), dim=1)
     else:
         W = W_live
         Winv = A_live
 
-    y = Xc @ W.T
+    y = pca["Xc"] @ W.T
     tau = y.std(dim=0)
     _, skew = moments(y)
     s = torch.where(skew >= 0.0, 1.0, -1.0).double()
@@ -177,7 +229,7 @@ def fit_ica_subspace(
     return {
         "W": W.cpu(),
         "Winv": Winv.cpu(),
-        "mu": mu.cpu(),
+        "mu": pca["mu"].cpu(),
         "tau": tau.cpu(),
         "s": s.cpu(),
         "rank": rank,
@@ -185,239 +237,29 @@ def fit_ica_subspace(
     }
 
 
-def _orth_optimize(
-    Zk_cpu: Tensor,
-    Zq_cpu: Tensor | None,
-    *,
-    mode: str,
-    seed: int = 0,
-    steps: int = 400,
-    lr: float = 0.15,
-    device: torch.device | None = None,
-) -> Tensor:
-    """Optimize an orthogonal matrix ``R`` ``[r, r]`` via skew-symmetric exponential map + Adam."""
-    dev = device if device is not None else torch.device("cpu")
-    r = Zk_cpu.shape[1]
-    Zk = Zk_cpu.float().to(dev)
-    Zq = None if Zq_cpu is None else Zq_cpu.float().to(dev)
-    R0 = random_orthogonal(r, seed, dtype=torch.float32).to(dev)
-    A = torch.zeros(r, r, device=dev, requires_grad=True)
-    opt = torch.optim.Adam([A], lr=lr)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-3)
-    for _ in range(steps):
-        opt.zero_grad()
-        S = 0.5 * (A - A.T)
-        Rm = torch.linalg.matrix_exp(S) @ R0
-        Yk = Zk @ Rm.T
-        if mode == "skew":
-            # Direct SiLU energy asymmetry: maximize sum_i (E[silu(y_i)^2] - E[silu(-y_i)^2])^2
-            ep = F.silu(Yk).pow(2).mean(dim=0)
-            em = F.silu(-Yk).pow(2).mean(dim=0)
-            loss = -(ep - em).pow(2).sum()
-        elif mode == "joint":
-            assert Zq is not None
-            Yq = Zq @ Rm.T
-            Ykn = Yk / Yk.std(dim=0, keepdim=True).clamp_min(1e-6)
-            Yqn = Yq / Yq.std(dim=0, keepdim=True).clamp_min(1e-6)
-            lk = (Ykn.abs() + F.softplus(-2.0 * Ykn.abs()) - 0.6931472).mean(dim=0)
-            lq = (Yqn.abs() + F.softplus(-2.0 * Yqn.abs()) - 0.6931472).mean(dim=0)
-            loss = lk.sum() + lq.sum()
-        elif mode == "skew-joint":
-            assert Zq is not None
-            Yq = Zq @ Rm.T
-            Ykn = Yk / Yk.std(dim=0, keepdim=True).clamp_min(1e-6)
-            Yqn = Yq / Yq.std(dim=0, keepdim=True).clamp_min(1e-6)
-            ak = F.silu(Ykn).pow(2).mean(dim=0) - F.silu(-Ykn).pow(2).mean(dim=0)
-            aq = F.silu(Yqn).pow(2).mean(dim=0) - F.silu(-Yqn).pow(2).mean(dim=0)
-            loss = -(ak.abs().sum() + aq.abs().sum())
-        else:
-            raise ValueError(f"Unknown orth contrast mode {mode!r}")
-        loss.backward()
-        opt.step()
-        sched.step()
-    with torch.no_grad():
-        S = 0.5 * (A - A.T)
-        return _sym_decorrelate((torch.linalg.matrix_exp(S) @ R0).cpu().double())
-
-
-def fit_skew_ica_subspace(
+def fit_ica_subspace(
     X: Tensor,
     *,
     seed: int = 0,
     rank_tol: float = 1e-4,
-    steps: int = 400,
-    lr: float = 0.15,
+    max_iter: int = 400,
+    tol: float = 1e-4,
     ica_device: torch.device | None = None,
 ) -> dict[str, Tensor | int]:
-    """Fit exact-inverse live-subspace SiLU-asymmetry (skew) ICA on rows of ``X`` ``[N, d]``."""
-    Xd = X.cpu().double()
-    n, d = Xd.shape
-    mu = Xd.mean(dim=0)
-    Xc = Xd - mu
-    eigvals, eigvecs = torch.linalg.eigh((Xc.T @ Xc) / max(n - 1, 1))
-    eigvals, eigvecs = eigvals.flip(0), eigvecs.flip(1)
-    rank = max(1, min(d, int((eigvals > rank_tol * eigvals[0].clamp_min(1e-30)).sum().item())))
-
-    U_live, e_live = eigvecs[:, :rank], eigvals[:rank].clamp_min(1e-30)
-    Z = (Xc @ U_live) * e_live.rsqrt()[None, :]
-    R = _orth_optimize(Z, None, mode="skew", seed=seed, steps=steps, lr=lr, device=ica_device)
-
-    W_live = (R * e_live.rsqrt()[None, :]) @ U_live.T
-    A_live = (U_live * e_live.sqrt()[None, :]) @ R.T
-    if rank < d:
-        U_dead = eigvecs[:, rank:]
-        W = torch.cat((W_live, U_dead.T), dim=0)
-        Winv = torch.cat((A_live, U_dead), dim=1)
-    else:
-        W, Winv = W_live, A_live
-
-    y = Xc @ W.T
-    tau = y.std(dim=0)
-    _, skew = moments(y)
-    s = torch.where(skew >= 0.0, 1.0, -1.0).double()
-    if rank < d:
-        tau[rank:] = 1.0
-        s[rank:] = 1.0
-    return {
-        "W": W.cpu(),
-        "Winv": Winv.cpu(),
-        "mu": mu.cpu(),
-        "tau": tau.clamp_min(1e-12).cpu(),
-        "s": s.cpu(),
-        "rank": rank,
-        "n_iter": steps,
-    }
+    """Fit exact-inverse live-subspace ``logcosh`` FastICA on rows of ``X`` ``[N, d]``."""
+    fp64_dev = ica_device if (ica_device is not None and ica_device.type == "cuda") else torch.device("cpu")
+    accel_dev = ica_device if (ica_device is not None and ica_device.type == "mps") else None
+    pca = _pca_whiten(X, rank_tol, fp64_dev)
+    R, n_iter = fastica_whitened(pca["Z"], seed=seed, max_iter=max_iter, tol=tol, accel_device=accel_dev)
+    return _finalize_basis(pca, R, n_iter)
 
 
-def fit_joint_ica_subspace(
-    Q: Tensor,
-    K: Tensor,
-    *,
-    mode: str = "joint",
-    seed: int = 0,
-    rank_tol: float = 1e-4,
-    steps: int = 400,
-    lr: float = 0.15,
-    ica_device: torch.device | None = None,
-) -> dict[str, Tensor | int]:
-    """Fit exact-inverse balanced joint Q+K ICA on paired ``Q`` ``[Nq, d]`` and ``K`` ``[Nk, d]``.
-
-    Uses the balanced QK pre-transform ``M = Lambda^{1/4} V^T C_K^{-1/2}`` (where
-    ``C_K^{1/2} C_Q C_K^{1/2} = V Lambda V^T``) so ``M K`` and ``M^{-T} Q`` share the identical
-    diagonal covariance ``Lambda^{1/2}``, then optimizes a shared orthogonal ``R`` under either
-    joint ``logcosh`` (``mode="joint"``) or L1 SiLU-energy asymmetry (``mode="skew-joint"``).
-    """
-    Kd = K.cpu().double()
-    Qd = Q.cpu().double()
-    nk, d = Kd.shape
-    mu_k = Kd.mean(dim=0)
-    Kc = Kd - mu_k
-    Qc = Qd - Qd.mean(dim=0)
-    eigvals, eigvecs = torch.linalg.eigh((Kc.T @ Kc) / max(nk - 1, 1))
-    eigvals, eigvecs = eigvals.flip(0), eigvecs.flip(1)
-    rank = max(1, min(d, int((eigvals > rank_tol * eigvals[0].clamp_min(1e-30)).sum().item())))
-
-    U_live, e_live = eigvecs[:, :rank], eigvals[:rank].clamp_min(1e-30)
-    Q_adj = (Qc @ U_live) * e_live.sqrt()[None, :]
-    lam, V = torch.linalg.eigh((Q_adj.T @ Q_adj) / max(len(Qd) - 1, 1))
-    lam, V = lam.flip(0).clamp_min(1e-12), V.flip(1)
-
-    M = (lam.pow(0.25)[:, None] * V.T) @ (e_live.rsqrt()[:, None] * U_live.T)
-    MinvT = (lam.pow(-0.25)[:, None] * V.T) @ (e_live.sqrt()[:, None] * U_live.T)
-    M_pinv = (U_live * e_live.sqrt()[None, :]) @ (V * lam.pow(-0.25)[None, :])
-
-    Zk = Kc @ M.T
-    Zq = Qc @ MinvT.T
-    if len(Zq) > len(Zk):
-        Zq = Zq[:: max(1, len(Zq) // len(Zk))][: len(Zk)]
-
-    R = _orth_optimize(Zk, Zq, mode=mode, seed=seed, steps=steps, lr=lr, device=ica_device)
-    W_live = R @ M
-    A_live = M_pinv @ R.T
-    if rank < d:
-        U_dead = eigvecs[:, rank:]
-        W = torch.cat((W_live, U_dead.T), dim=0)
-        Winv = torch.cat((A_live, U_dead), dim=1)
-    else:
-        W, Winv = W_live, A_live
-
-    y = Kc @ W.T
-    tau = y.std(dim=0)
-    _, skew = moments(y)
-    s = torch.where(skew >= 0.0, 1.0, -1.0).double()
-    if rank < d:
-        tau[rank:] = 1.0
-        s[rank:] = 1.0
-    return {
-        "W": W.cpu(),
-        "Winv": Winv.cpu(),
-        "mu": mu_k.cpu(),
-        "tau": tau.clamp_min(1e-12).cpu(),
-        "s": s.cpu(),
-        "rank": rank,
-        "n_iter": steps,
-    }
-
-
-def make_control_basis(
-    X: Tensor,
-    kind: str,
-    *,
-    ica_entry: dict[str, Tensor | int] | None = None,
-    seed: int = 0,
-    rank_tol: float = 1e-4,
-) -> dict[str, Tensor | int]:
-    """Construct a basis dict ``(W, Winv, mu, tau, s, rank)`` for ``kind`` in
-    ``{'ica', 'ica-neg', 'native', 'rotated', 'whitened-random'}``.
-    """
-    kind = kind.lower()
-    if kind == "ica":
-        assert ica_entry is not None
-        return dict(ica_entry)
-    if kind == "ica-neg":
-        assert ica_entry is not None
-        out = dict(ica_entry)
-        out["s"] = -ica_entry["s"].clone()
-        return out
-
-    Xd = X.double()
-    n, d = Xd.shape
-    mu = Xd.mean(dim=0)
-    Xc = Xd - mu
-    rank = d
-    if kind == "native":
-        W = torch.eye(d, dtype=torch.float64)
-        Winv = W.clone()
-    elif kind == "rotated":
-        W = random_orthogonal(d, seed=seed, dtype=torch.float64)
-        Winv = W.T.contiguous()
-    elif kind == "whitened-random":
-        cov = (Xc.T @ Xc) / max(n - 1, 1)
-        eigvals, eigvecs = torch.linalg.eigh(cov)
-        eigvals = eigvals.flip(0)
-        eigvecs = eigvecs.flip(1)
-        rank = max(1, int((eigvals > rank_tol * eigvals[0].clamp_min(1e-30)).sum().item()))
-        U_live, e_live = eigvecs[:, :rank], eigvals[:rank].clamp_min(1e-30)
-        R = random_orthogonal(rank, seed=seed, dtype=torch.float64)
-        W_live = (R * e_live.rsqrt()[None, :]) @ U_live.T
-        A_live = (U_live * e_live.sqrt()[None, :]) @ R.T
-        if rank < d:
-            U_dead = eigvecs[:, rank:]
-            W = torch.cat((W_live, U_dead.T), dim=0)
-            Winv = torch.cat((A_live, U_dead), dim=1)
-        else:
-            W, Winv = W_live, A_live
-    else:
-        raise ValueError(f"Unknown basis kind {kind!r}")
-
-    y = Xc @ W.T
-    tau = y.std(dim=0).clamp_min(1e-12)
-    _, skew = moments(y)
-    s = torch.where(skew >= 0.0, 1.0, -1.0).double()
-    if rank < d:
-        tau[rank:] = 1.0
-        s[rank:] = 1.0
-    return {"W": W, "Winv": Winv, "mu": mu, "tau": tau, "s": s, "rank": rank, "n_iter": 0}
+def _whitened_random_null(pca_e: dict, pca_o: dict) -> float:
+    """Split-half median ``|cos|`` null baseline between two random whitened rotations."""
+    re, ro = int(pca_e["rank"]), int(pca_o["rank"])
+    Ae = (pca_e["U_live"].cpu() * pca_e["sqrt_e"].cpu()[None, :]) @ random_orthogonal(re, seed=11).T
+    Ao = (pca_o["U_live"].cpu() * pca_o["sqrt_e"].cpu()[None, :]) @ random_orthogonal(ro, seed=12).T
+    return best_cos(Ae, Ao).median().item()
 
 
 def fit_model_ica(
@@ -431,7 +273,7 @@ def fit_model_ica(
     overwrite: bool = False,
     log=print,
 ) -> Path:
-    """Stage 1: fit full-head post-``k_norm`` ICA per ``(layer, kv_head)`` from ``TeacherCache``."""
+    """Stage 1: fit full-head post-``k_norm`` ``logcosh`` FastICA per ``(layer, kv_head)``."""
     out_path = ica_path(cache.model_id, cache.seq_len)
     if out_path.exists() and not overwrite:
         log(f"ICA basis already present at {out_path}; pass --overwrite to refit")
@@ -441,7 +283,7 @@ def fit_model_ica(
     SUMMARY.mkdir(parents=True, exist_ok=True)
 
     device = torch.device(device_name) if device_name else default_device()
-    ica_dev = device
+    configure_cuda(device)
     even_idx = cache.calib_fit_indices
     odd_idx = cache.eval_indices
     skip = cache.skip
@@ -450,70 +292,151 @@ def fit_model_ica(
     log(
         f"fitting Stage 1 ICA on {cache.model_id}: "
         f"{len(cache.att_layers)} layers, {len(even_idx)} fit docs / {len(odd_idx)} held-out docs "
-        f"(FastICA device: {ica_dev}) ..."
+        f"(device: {device}) ..."
     )
-
-    keys_even: dict[tuple[int, int], Tensor] = {}
-    keys_odd: dict[tuple[int, int], Tensor] = {}
-    for l in cache.att_layers:
-        sp = cache.specs[l]
-        ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=cache.dtype).to(device)
-        xe = cache.load_x(l, even_idx, device=device)
-        xo = cache.load_x(l, odd_idx, device=device)
-        _, ke = ta.qk(xe, apply_norms=True)
-        _, ko = ta.qk(xo, apply_norms=True)
-        ke = ke[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
-        ko = ko[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
-        for g in range(sp.kv_heads):
-            keys_even[(l, g)] = ke[:, g].contiguous()
-            keys_odd[(l, g)] = ko[:, g].contiguous()
-
-    log(f"  extracted calibration keys in {time.time() - t0:.1f}s")
-
-    def _fit_one(key: tuple[int, int]) -> tuple[tuple[int, int], dict]:
-        Ke, Ko = keys_even[key], keys_odd[key]
-        fit_e = fit_ica_subspace(Ke, seed=0, rank_tol=rank_tol, max_iter=max_iter, tol=tol, ica_device=ica_dev)
-        fit_o = fit_ica_subspace(Ko, seed=1, rank_tol=rank_tol, max_iter=max_iter, tol=tol, ica_device=ica_dev)
-        mu = fit_e["mu"]
-        Ko_c = Ko.double() - mu
-        y_ica = Ko_c @ fit_e["W"].T
-        r = int(fit_e["rank"])
-        ku_nat, sk_nat = moments(Ko_c)
-        ku_ica, sk_ica = moments(y_ica[:, :r])
-        shalf = best_cos(fit_e["Winv"][:, :r], fit_o["Winv"][:, :int(fit_o["rank"])]).median().item()
-        wr_e = make_control_basis(Ke, "whitened-random", seed=11, rank_tol=rank_tol)
-        wr_o = make_control_basis(Ko, "whitened-random", seed=12, rank_tol=rank_tol)
-        null_cos = best_cos(wr_e["Winv"][:, :int(wr_e["rank"])], wr_o["Winv"][:, :int(wr_o["rank"])]).median().item()
-        stats = {
-            "rank": r,
-            "n_iter": int(fit_e["n_iter"]),
-            "kurt_nat": ku_nat.median().item(),
-            "kurt_ica": ku_ica.median().item(),
-            "kurt_gt3": int((ku_ica > 3.0).sum().item()),
-            "skew_nat": sk_nat.abs().median().item(),
-            "skew_ica": sk_ica.abs().median().item(),
-            "split_half": shalf,
-            "split_null": null_cos,
-        }
-        return key, {"fit": fit_e, "stats": stats}
 
     tasks = [(l, g) for l in cache.att_layers for g in range(cache.specs[l].kv_heads)]
     results: dict[tuple[int, int], dict] = {}
-    if ica_dev.type in ("cuda", "mps") or workers <= 1:
-        iterator = (_fit_one(key) for key in tasks)
+
+    if device.type == "cuda":
+        # Fast CUDA path: keep calibration keys & PCA on GPU, batch all heads by live rank!
+        pcas_even: dict[tuple[int, int], dict] = {}
+        pcas_odd: dict[tuple[int, int], dict] = {}
+        keys_odd_cpu: dict[tuple[int, int], Tensor] = {}
+
+        with torch.inference_mode():
+            for l in cache.att_layers:
+                sp = cache.specs[l]
+                ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=cache.dtype).to(device)
+                xe = cache.load_x(l, even_idx, device=device)
+                xo = cache.load_x(l, odd_idx, device=device)
+                _, ke = ta.qk(xe)
+                _, ko = ta.qk(xo)
+                ke = ke[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim)
+                ko = ko[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim)
+                for g in range(sp.kv_heads):
+                    pcas_even[(l, g)] = _pca_whiten(ke[:, g], rank_tol, device)
+                    pcas_odd[(l, g)] = _pca_whiten(ko[:, g], rank_tol, device)
+                    keys_odd_cpu[(l, g)] = ko[:, g].cpu()
+
+        log(f"  extracted & whitened {len(tasks)} KV heads in {time.time() - t0:.2f}s")
+
+        # Group all (even, odd) FastICA solves by (N, rank) and run batched 3D FastICA
+        groups: dict[tuple[int, int], list[tuple[str, tuple[int, int], int, Tensor]]] = defaultdict(list)
+        for key in tasks:
+            ze = pcas_even[key]["Z"]
+            zo = pcas_odd[key]["Z"]
+            groups[(ze.shape[0], ze.shape[1])].append(("e", key, 0, ze))
+            groups[(zo.shape[0], zo.shape[1])].append(("o", key, 1, zo))
+
+        fits_e: dict[tuple[int, int], dict] = {}
+        fits_o: dict[tuple[int, int], dict] = {}
+        for (_n, _r), items in groups.items():
+            z_batch = torch.stack([it[3] for it in items], dim=0)
+            seeds = [it[2] for it in items]
+            R_batch, iters_list = fastica_whitened_batch(z_batch, seeds, max_iter=max_iter, tol=tol)
+            for idx, (split, key, _seed, _z) in enumerate(items):
+                pca = pcas_even[key] if split == "e" else pcas_odd[key]
+                fit = _finalize_basis(pca, R_batch[idx], iters_list[idx])
+                if split == "e":
+                    fits_e[key] = fit
+                else:
+                    fits_o[key] = fit
+
+        for key in tasks:
+            fit_e, fit_o = fits_e[key], fits_o[key]
+            Ko = keys_odd_cpu[key]
+            Ko_c = Ko.double() - fit_e["mu"]
+            y_ica = Ko_c @ fit_e["W"].T
+            r = int(fit_e["rank"])
+            ku_nat, sk_nat = moments(Ko_c)
+            ku_ica, sk_ica = moments(y_ica[:, :r])
+            shalf = best_cos(fit_e["Winv"][:, :r], fit_o["Winv"][:, : int(fit_o["rank"])]).median().item()
+            null_cos = _whitened_random_null(pcas_even[key], pcas_odd[key])
+            stats = {
+                "rank": r,
+                "n_iter": int(fit_e["n_iter"]),
+                "kurt_nat": ku_nat.median().item(),
+                "kurt_ica": ku_ica.median().item(),
+                "kurt_gt3": int((ku_ica > 3.0).sum().item()),
+                "skew_nat": sk_nat.abs().median().item(),
+                "skew_ica": sk_ica.abs().median().item(),
+                "split_half": shalf,
+                "split_null": null_cos,
+            }
+            results[key] = {"fit": fit_e, "stats": stats}
+            log(
+                f"  L{key[0]} kv{key[1]}: rank={stats['rank']} kurt {stats['kurt_nat']:.2f}->{stats['kurt_ica']:.2f} "
+                f"|skew| {stats['skew_nat']:.2f}->{stats['skew_ica']:.2f} "
+                f"split-half {stats['split_half']:.2f} ({stats['split_null']:.2f}) iters={stats['n_iter']}"
+            )
     else:
-        pool = ThreadPoolExecutor(max_workers=min(workers, len(tasks)))
-        iterator = pool.map(_fit_one, tasks)
-    try:
-        for k, res in iterator:
-            results[k] = res
-            s = res["stats"]
-            log(f"  L{k[0]} kv{k[1]}: rank={s['rank']} kurt {s['kurt_nat']:.2f}->{s['kurt_ica']:.2f} "
-                f"|skew| {s['skew_nat']:.2f}->{s['skew_ica']:.2f} split-half {s['split_half']:.2f} ({s['split_null']:.2f}) "
-                f"iters={s['n_iter']}")
-    finally:
-        if ica_dev.type not in ("cuda", "mps") and workers > 1:
-            pool.shutdown()
+        # CPU / MPS path
+        keys_even: dict[tuple[int, int], Tensor] = {}
+        keys_odd: dict[tuple[int, int], Tensor] = {}
+        with torch.inference_mode():
+            for l in cache.att_layers:
+                sp = cache.specs[l]
+                ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=cache.dtype).to(device)
+                xe = cache.load_x(l, even_idx, device=device)
+                xo = cache.load_x(l, odd_idx, device=device)
+                _, ke = ta.qk(xe)
+                _, ko = ta.qk(xo)
+                ke = ke[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
+                ko = ko[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
+                for g in range(sp.kv_heads):
+                    keys_even[(l, g)] = ke[:, g].contiguous()
+                    keys_odd[(l, g)] = ko[:, g].contiguous()
+
+        log(f"  extracted calibration keys in {time.time() - t0:.1f}s")
+
+        def _fit_one(key: tuple[int, int]) -> tuple[tuple[int, int], dict]:
+            Ke, Ko = keys_even[key], keys_odd[key]
+            pca_e = _pca_whiten(Ke, rank_tol, torch.device("cpu"))
+            pca_o = _pca_whiten(Ko, rank_tol, torch.device("cpu"))
+            accel = device if device.type == "mps" else None
+            Re, n_it_e = fastica_whitened(pca_e["Z"], seed=0, max_iter=max_iter, tol=tol, accel_device=accel)
+            Ro, n_it_o = fastica_whitened(pca_o["Z"], seed=1, max_iter=max_iter, tol=tol, accel_device=accel)
+            fit_e = _finalize_basis(pca_e, Re, n_it_e)
+            fit_o = _finalize_basis(pca_o, Ro, n_it_o)
+            Ko_c = Ko.double() - fit_e["mu"]
+            y_ica = Ko_c @ fit_e["W"].T
+            r = int(fit_e["rank"])
+            ku_nat, sk_nat = moments(Ko_c)
+            ku_ica, sk_ica = moments(y_ica[:, :r])
+            shalf = best_cos(fit_e["Winv"][:, :r], fit_o["Winv"][:, : int(fit_o["rank"])]).median().item()
+            null_cos = _whitened_random_null(pca_e, pca_o)
+            stats = {
+                "rank": r,
+                "n_iter": int(fit_e["n_iter"]),
+                "kurt_nat": ku_nat.median().item(),
+                "kurt_ica": ku_ica.median().item(),
+                "kurt_gt3": int((ku_ica > 3.0).sum().item()),
+                "skew_nat": sk_nat.abs().median().item(),
+                "skew_ica": sk_ica.abs().median().item(),
+                "split_half": shalf,
+                "split_null": null_cos,
+            }
+            return key, {"fit": fit_e, "stats": stats}
+
+        if device.type == "mps" or workers <= 1:
+            iterator = (_fit_one(key) for key in tasks)
+            pool = None
+        else:
+            pool = ThreadPoolExecutor(max_workers=min(workers, len(tasks)))
+            iterator = pool.map(_fit_one, tasks)
+        try:
+            for k, res in iterator:
+                results[k] = res
+                s = res["stats"]
+                log(
+                    f"  L{k[0]} kv{k[1]}: rank={s['rank']} kurt {s['kurt_nat']:.2f}->{s['kurt_ica']:.2f} "
+                    f"|skew| {s['skew_nat']:.2f}->{s['skew_ica']:.2f} "
+                    f"split-half {s['split_half']:.2f} ({s['split_null']:.2f}) iters={s['n_iter']}"
+                )
+        finally:
+            if pool is not None:
+                pool.shutdown()
 
     payload = {
         "model_id": cache.model_id,
@@ -528,8 +451,10 @@ def fit_model_ica(
     md = [
         f"# Stage 1 ICA basis: {cache.model_id} (full head_dim)",
         "",
-        (f"Fitted on {len(even_idx)} even DCLM docs (T={cache.seq_len}, skip={skip}), evaluated on {len(odd_idx)} odd docs. "
-        f"Wall time: {time.time() - t0:.1f}s."),
+        (
+            f"Fitted on {len(even_idx)} even DCLM docs (T={cache.seq_len}, skip={skip}), evaluated on {len(odd_idx)} odd docs. "
+            f"Wall time: {time.time() - t0:.1f}s."
+        ),
         "",
         "| layer, kv | rank | kurt native -> ICA | dims > 3 | |skew| native -> ICA | split-half |cos| (null) | iters |",
         "|---|---:|---|---:|---|---|---:|",

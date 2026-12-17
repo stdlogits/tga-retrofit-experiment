@@ -39,15 +39,14 @@ def default_dtype(device: torch.device) -> torch.dtype:
     return torch.float32
 
 
-def parse_dtype(name: str, device: torch.device) -> torch.dtype:
-    key = name.lower()
-    if key == "auto":
-        return default_dtype(device)
-    table = {"bf16": torch.bfloat16, "bfloat16": torch.bfloat16, "fp16": torch.float16,
-             "float16": torch.float16, "fp32": torch.float32, "float32": torch.float32}
-    if key not in table:
-        raise ValueError(f"Unsupported dtype {name!r}; expected one of {sorted(table)} or 'auto'")
-    return table[key]
+def configure_cuda(device: torch.device) -> None:
+    """Enable TF32 and reduced-precision BF16 reductions on CUDA GPUs (4090, H100)."""
+    if device.type != "cuda":
+        return
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
+    torch.set_float32_matmul_precision("high")
 
 
 def rotate_half(x: Tensor) -> Tensor:
@@ -174,21 +173,24 @@ class TeacherAttention(nn.Module):
         return y * gain
 
     @torch.no_grad()
-    def qk(self, x: Tensor, *, apply_norms: bool = True) -> tuple[Tensor, Tensor]:
+    def qk(self, x: Tensor) -> tuple[Tensor, Tensor]:
         """Compute original teacher pre-RoPE ``(q, k)`` ``[B, T, H/KV, HD]`` in FP32."""
         sp = self.spec
         B, T, _ = x.shape
         xm = x.to(self.Wq.dtype)
-        q = F.linear(xm, self.Wq, self.bq)
-        k = F.linear(xm, self.Wk, self.bk)
-        q = q.view(B, T, sp.q_heads, sp.head_dim).float()
-        k = k.view(B, T, sp.kv_heads, sp.head_dim).float()
-        if apply_norms:
-            if sp.has_q_norm:
-                q = self._norm(q, self.q_gain, sp.q_norm_eps, sp.q_norm_full_proj)
-            if sp.has_k_norm:
-                k = self._norm(k, self.k_gain, sp.k_norm_eps, sp.k_norm_full_proj)
+        q = F.linear(xm, self.Wq, self.bq).view(B, T, sp.q_heads, sp.head_dim).float()
+        k = F.linear(xm, self.Wk, self.bk).view(B, T, sp.kv_heads, sp.head_dim).float()
+        if sp.has_q_norm:
+            q = self._norm(q, self.q_gain, sp.q_norm_eps, sp.q_norm_full_proj)
+        if sp.has_k_norm:
+            k = self._norm(k, self.k_gain, sp.k_norm_eps, sp.k_norm_full_proj)
         return q, k
+
+    @torch.no_grad()
+    def qk_rope(self, x: Tensor, cos: Tensor | None, sin: Tensor | None) -> tuple[Tensor, Tensor]:
+        """Compute original teacher post-RoPE ``(q, k)`` ``[B, H/KV, T, HD]`` in FP32."""
+        qh, kh = self.qk(x)
+        return apply_rope(qh.transpose(1, 2), cos, sin), apply_rope(kh.transpose(1, 2), cos, sin)
 
     @torch.no_grad()
     def attn_logp(
@@ -200,7 +202,7 @@ class TeacherAttention(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Compute exact teacher log attention probabilities ``[B, H, T, T]`` (FP32) + pre-RoPE ``(q, k)``."""
         sp = self.spec
-        qh, kh = self.qk(x, apply_norms=True)
+        qh, kh = self.qk(x)
         qt = apply_rope(qh.transpose(1, 2), cos, sin)
         kt = apply_rope(kh.transpose(1, 2), cos, sin)
         B, H, T, HD = qt.shape

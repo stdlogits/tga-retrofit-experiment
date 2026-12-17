@@ -2,12 +2,11 @@
 
 Depends strictly on the ``neuron_lens`` package (never on ``neuron-lens/scripts/``).
 
-Because the standardized pre-norm SiLU TGA/DGA architecture absorbs the ICA basis directly into
-``q_proj`` and ``k_proj`` (and folds pinning stats into ``k_proj_frozen``/``k_bias_frozen``), each
-channel ``(layer, kv_head, c)`` IS a query neuron directly:
+Because canonical TGA absorbs the ICA basis directly into ``q_proj`` and ``k_proj`` (and folds key
+pinning stats into ``k_proj_frozen``/``k_bias_frozen``), each channel ``(layer, kv_head, c)`` IS a
+query neuron directly:
 - Its key read covector at attention input is row ``g*HD + c`` of ``k_proj`` (times ``γ_in``).
-- Its query read covector for head ``h`` is ``q_gain[h, c]`` times row ``h*HD + c`` of ``q_proj``
-  (times ``γ_in``).
+- Its query read covector for head ``h`` is row ``h*HD + c`` of ``q_proj`` (times ``γ_in``).
 - Its per-query logit work is ``w_{h,t,c} = scale * q_{h,t,c} * (E_A[k_{g,.,c}] - mean_{s<=t} k_{g,.,c})``.
 """
 
@@ -25,7 +24,14 @@ from neuron_lens.readout import layer_reads, s_tops
 from neuron_lens.weights import tensors as load_named_tensors
 from torch import Tensor
 
-from .adapter import AttnSpec, ModelAdapter, causal_mask, default_device, parse_dtype
+from .adapter import (
+    AttnSpec,
+    ModelAdapter,
+    causal_mask,
+    configure_cuda,
+    default_device,
+    default_dtype,
+)
 from .cache import TeacherCache
 from .distill import pr_abs, pr_rows
 from .paths import SUMMARY, model_stem
@@ -51,8 +57,7 @@ def _scale_input_rows(W: Tensor, g1: Tensor | None, model_id: str) -> Tensor:
 
 def _top_per_doc(scores: Tensor, k: int, skip: int) -> list[tuple[int, int, float]]:
     """Top-``k`` ``(doc_idx, pos, score)`` entries from ``scores`` ``[N_docs, T']``, at most 1 per doc."""
-    # Max over positions per doc, then top-k docs — O(N_docs * T') instead of sorting N_docs*T'
-    max_vals, max_pos = scores.float().max(dim=1)  # [N_docs]
+    max_vals, max_pos = scores.float().max(dim=1)
     k_eff = min(k, max_vals.numel())
     top_v, top_d = max_vals.topk(k_eff)
     return [(int(d), int(max_pos[d]) + skip, float(v)) for d, v in zip(top_d.tolist(), top_v.tolist())]
@@ -74,7 +79,7 @@ def _top_events_per_doc(w_unit: Tensor, k: int, skip: int) -> list[tuple[int, in
     return out
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def collect_units(
     ckpt: dict,
     cache: TeacherCache,
@@ -84,7 +89,6 @@ def collect_units(
     top_keys: int = 8,
     top_events: int = 6,
     top_units_per_kv: int = 5,
-    dtype_name: str = "auto",
     device_name: str | None = None,
     log=print,
 ) -> dict:
@@ -94,12 +98,13 @@ def collect_units(
     cfg = ckpt["config"]
     model_id = cfg["model_id"]
     device = torch.device(device_name) if device_name else default_device()
-    compute_dtype = parse_dtype(dtype_name, device)
+    configure_cuda(device)
+    compute_dtype = default_dtype(device)
     att_layers = list(cfg["att_layers"])
     skip = int(cfg["skip"])
 
     eval_idx = cache.eval_indices[:n_docs]
-    docs = cache.docs[eval_idx]  # [N_docs, T]
+    docs = cache.docs[eval_idx]
     N_docs, T = docs.shape
 
     log(f"loading {model_id} in {compute_dtype} on {device} for Stage 4 activation pass ({N_docs} docs) ...")
@@ -116,12 +121,12 @@ def collect_units(
         students[l] = st
         masks[l] = causal_mask(T, device, sliding_window=sp.sliding_window)
 
-    # Accumulators per layer (kept on CPU in compact fp16/int16)
     buf = {
         l: {"g": [], "w": [], "amax": [], "amass": [], "rate_sum": 0.0, "key_pr_sum": 0.0, "work_pr_sum": 0.0, "n": 0}
         for l in att_layers
     }
     n_pos = torch.arange(1, T + 1, device=device, dtype=torch.float32)[None, None, :, None]
+    use_bf16_mm = compute_dtype in (torch.bfloat16, torch.float16) and device.type in ("cuda", "mps")
 
     def _observe(layer: int, x: Tensor, q: Tensor, k: Tensor, z: Tensor) -> None:
         sp = students[layer].spec
@@ -129,21 +134,27 @@ def collect_units(
         KV, G, H, HD = sp.kv_heads, sp.gqa_groups, sp.q_heads, sp.head_dim
         qg = q.view(B, KV, G, T, HD)
         kg = k.unsqueeze(2)
-        logits = torch.matmul(qg, kg.transpose(-1, -2)).reshape(B, H, T, T) * sp.scaling
-        A = logits.masked_fill(~masks[layer], -1e9).softmax(dim=-1)  # [B, H, T, T]
-        cm = k.cumsum(dim=2) / n_pos  # [B, KV, T, HD]
-        dk = torch.matmul(A.view(B, KV, G, T, T), kg) - cm.unsqueeze(2)
-        w = (qg * dk).reshape(B, H, T, HD) * sp.scaling  # [B, H, T, HD]
+        if use_bf16_mm:
+            logits = torch.matmul(qg.to(compute_dtype), kg.to(compute_dtype).transpose(-1, -2)).float()
+        else:
+            logits = torch.matmul(qg, kg.transpose(-1, -2))
+        logits = logits.reshape(B, H, T, T) * sp.scaling
+        A = logits.masked_fill(~masks[layer], -1e9).softmax(dim=-1)
+        cm = k.cumsum(dim=2) / n_pos
+        if use_bf16_mm:
+            dk = torch.matmul(A.view(B, KV, G, T, T).to(compute_dtype), kg.to(compute_dtype)).float() - cm.unsqueeze(2)
+        else:
+            dk = torch.matmul(A.view(B, KV, G, T, T), kg) - cm.unsqueeze(2)
+        w = (qg * dk).reshape(B, H, T, HD) * sp.scaling
 
-        # Post-SiLU pre-RMSNorm magnitude g = silu(z - b) for top-key ranking
-        g_act = F.silu(z - students[layer].threshold)  # [B, T, KV, HD]
+        g_act = F.silu(z)
         o = buf[layer]
         o["g"].append(g_act[:, skip:].half().cpu())
-        o["w"].append(w[:, :, skip:].transpose(1, 2).half().cpu())  # [B, T', H, HD]
-        amass, amax = A[:, :, skip:].max(dim=-1)  # [B, H, T']
+        o["w"].append(w[:, :, skip:].transpose(1, 2).half().cpu())
+        amass, amax = A[:, :, skip:].max(dim=-1)
         o["amax"].append(amax.transpose(1, 2).short().cpu())
         o["amass"].append(amass.transpose(1, 2).half().cpu())
-        o["rate_sum"] += (z[:, skip:] > students[layer].threshold).float().mean().item() * B
+        o["rate_sum"] += (z[:, skip:] > 0.0).float().mean().item() * B
         o["key_pr_sum"] += pr_rows(k[:, :, skip:]).mean().item() * B
         o["work_pr_sum"] += pr_abs(w[:, :, skip:]).mean().item() * B
         o["n"] += B
@@ -155,7 +166,6 @@ def collect_units(
             lm(input_ids=ids, use_cache=False)
     log(f"  collected activations over {N_docs} docs in {time.time() - t0:.1f}s")
 
-    # Summarize every unit and extract top contexts/events for top_units_per_kv per KV head
     layer_summary = {}
     unit_stats = {}
     featured: list[dict] = []
@@ -163,9 +173,9 @@ def collect_units(
     for l in att_layers:
         sp = students[l].spec
         o = buf[l]
-        g_all = torch.cat(o["g"], dim=0)        # [N, T', KV, HD]
-        w_all = torch.cat(o["w"], dim=0)        # [N, T', H, HD]
-        amax_all = torch.cat(o["amax"], dim=0)  # [N, T', H]
+        g_all = torch.cat(o["g"], dim=0)
+        w_all = torch.cat(o["w"], dim=0)
+        amax_all = torch.cat(o["amax"], dim=0)
         amass_all = torch.cat(o["amass"], dim=0)
         n = max(1, o["n"])
         layer_summary[l] = {
@@ -176,13 +186,13 @@ def collect_units(
 
         for kv in range(sp.kv_heads):
             hs = list(range(kv * sp.gqa_groups, (kv + 1) * sp.gqa_groups))
-            w_kv = w_all[:, :, hs, :].float()  # [N, T', G, HD]
-            g_kv = g_all[:, :, kv, :].float()  # [N, T', HD]
-            work_per_head = w_kv.abs().mean(dim=(0, 1))  # [G, HD]
-            work_total = work_per_head.sum(dim=0)        # [HD]
+            w_kv = w_all[:, :, hs, :].float()
+            g_kv = g_all[:, :, kv, :].float()
+            work_per_head = w_kv.abs().mean(dim=(0, 1))
+            work_total = work_per_head.sum(dim=0)
             work_share = work_total / work_total.sum().clamp_min(1e-12)
-            best_h_loc = work_per_head.argmax(dim=0)     # [HD]
-            fire_rate = (g_kv > 0.0).float().mean(dim=(0, 1))  # [HD]
+            best_h_loc = work_per_head.argmax(dim=0)
+            fire_rate = (g_kv > 0.0).float().mean(dim=(0, 1))
             ranks = work_share.argsort(descending=True).argsort()
 
             unit_stats[(l, kv)] = {
@@ -194,10 +204,10 @@ def collect_units(
 
             top_cs = work_share.argsort(descending=True)[:top_units_per_kv].tolist()
             for c in top_cs:
-                gc = g_kv[:, :, c]
-                wc = w_kv[:, :, :, c]
-                tkeys = _top_per_doc(gc, top_keys, skip)
-                tevts_raw = _top_events_per_doc(wc, top_events, skip)
+                gc_t = g_kv[:, :, c]
+                wc_t = w_kv[:, :, :, c]
+                tkeys = _top_per_doc(gc_t, top_keys, skip)
+                tevts_raw = _top_events_per_doc(wc_t, top_events, skip)
                 tevts = []
                 for d, q_pos, h_loc, wv in tevts_raw:
                     h_abs = hs[h_loc]
@@ -227,7 +237,7 @@ def collect_units(
     }
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def read_units_through_lenses(
     ckpt: dict,
     units_data: dict,
@@ -243,6 +253,7 @@ def read_units_through_lenses(
     model_id = cfg["model_id"]
     att_layers = list(cfg["att_layers"])
     device = torch.device(device_name) if device_name else default_device()
+    configure_cuda(device)
 
     t0 = time.time()
     log(f"running Stage 4 S-lens & R-lens reads for {model_id} across {len(att_layers)} layers ...")
@@ -272,18 +283,10 @@ def read_units_through_lenses(
         g1 = None if parts.n1 is None else arch.norm_scale(model_id, lay, parts.n1, device)
         st = ckpt["layers"][l]
 
-        # Trained & init covector rows at attention input (times γ_in, centred if LayerNorm)
-        # Key: k_proj (frozen scaling is positive per row -> identical direction)
+        # Canonical TGA: both key and query gates fire on the positive side of k_proj / q_proj directly
         Wk_tr = _scale_input_rows(st["k_proj"].to(device), g1, model_id)
         Wk_in = _scale_input_rows(ckpt["init_k_proj"][l].to(device), g1, model_id)
-
-        # Query: under TGA (q_gate=True), the gate fires on the positive side of q_proj directly
-        # (q_gain sets attractive/repulsive sign after SiLU); under DGA, q is linear so q_gain * q_proj.
-        if st.get("q_gate", False):
-            Wq_tr = _scale_input_rows(st["q_proj"].to(device), g1, model_id)
-        else:
-            qg_tr = st["q_gain"].to(device).reshape(-1, 1)
-            Wq_tr = _scale_input_rows(st["q_proj"].to(device) * qg_tr, g1, model_id)
+        Wq_tr = _scale_input_rows(st["q_proj"].to(device), g1, model_id)
         Wq_in = _scale_input_rows(ckpt["init_q_proj"][l].to(device), g1, model_id)
 
         has_prev = l > 0
@@ -409,13 +412,15 @@ def render_unit_cards(ckpt: dict, units_data: dict, lens_data: dict) -> str:
     L = [
         f"# Stage 4 Unit Cards: {model_id} — `{cfg['run_name']}`",
         "",
-        (f"Frozen pre-norm SiLU {'TGA' if cfg.get('q_gate', False) else 'DGA'} (NoPE), {len(docs)} held-out DCLM docs. "
-        f"Each featured unit shows its S-lens & R-lens weight reads (trained vs. ICA init, with cosines in the residual "
-        f"metric), its top key firings `⟪ ⟫`, and its top attention events `⟦query⟧ → ⟪key⟫`."),
+        (
+            f"Frozen canonical pre-norm SiLU TGA (NoPE), {len(docs)} held-out DCLM docs. "
+            f"Each featured unit shows its S-lens & R-lens weight reads (trained vs. ICA init, with cosines in the residual "
+            f"metric), its top key firings `⟪ ⟫`, and its top attention events `⟦query⟧ → ⟪key⟫`."
+        ),
         "",
         "## Per-layer population summary (student forward pass)",
         "",
-        "| layer | firing rate (z > b) | key PR | work PR |",
+        "| layer | firing rate (z > 0) | key PR | work PR |",
         "|---|---:|---:|---:|",
     ]
     for l in cfg["att_layers"]:
@@ -474,7 +479,6 @@ def interpret_checkpoint(
     top_units_per_kv: int = 4,
     top_k_tokens: int = 8,
     skip_lenses: bool = False,
-    dtype_name: str = "auto",
     device_name: str | None = None,
     log=print,
 ) -> Path:
@@ -487,7 +491,6 @@ def interpret_checkpoint(
         n_docs=n_docs,
         batch_size=batch_size,
         top_units_per_kv=top_units_per_kv,
-        dtype_name=dtype_name,
         device_name=device_name,
         log=log,
     )
@@ -514,7 +517,7 @@ def interpret_checkpoint(
     return cards_path
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def align_checkpoints(
     ckpt_a_path: Path,
     ckpt_b_path: Path,
@@ -526,6 +529,7 @@ def align_checkpoints(
 ) -> str:
     """Compare pre-SiLU unit activations ``z`` of two checkpoints teacher-forced on held-out docs."""
     dev = torch.device(device_name) if device_name else default_device()
+    configure_cuda(dev)
     ck_a = torch.load(ckpt_a_path, weights_only=False)
     ck_b = torch.load(ckpt_b_path, weights_only=False)
     layers = sorted(set(ck_a["config"]["att_layers"]) & set(ck_b["config"]["att_layers"]))
@@ -537,8 +541,10 @@ def align_checkpoints(
     lines = [
         f"# Unit alignment: `{name_a}` → `{name_b}`",
         "",
-        (f"{len(eval_idx)} held-out docs, teacher-forced. For each unit of A, its best `|corr|` among B's units "
-        f"in the same KV head: median / mean / share > 0.8."),
+        (
+            f"{len(eval_idx)} held-out docs, teacher-forced. For each unit of A, its best `|corr|` among B's units "
+            f"in the same KV head: median / mean / share > 0.8."
+        ),
         "",
         "| layer | median best |corr| | mean best |corr| | share > 0.8 |",
         "|---|---:|---:|---:|",

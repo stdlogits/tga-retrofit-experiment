@@ -3,8 +3,7 @@ data/**
 !data/.gitkeep
 !data/summary/
 !data/summary/**
-logs/**
-!logs/.gitkeep
+logs/
 runs/
 tmp/
 

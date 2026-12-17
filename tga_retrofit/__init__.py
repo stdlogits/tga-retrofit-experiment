@@ -1,6 +1,10 @@
-"""Pre-norm SiLU Triply Gated Attention (TGA) retrofitting built on neuron-lens."""
+"""Canonical Triply Gated Attention (TGA) retrofitting built on neuron-lens."""
 
 from __future__ import annotations
+
+import os
+
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 from .paths import CACHE, DATA, ROOT, RUNS, SUMMARY
 
