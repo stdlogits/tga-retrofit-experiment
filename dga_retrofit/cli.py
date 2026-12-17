@@ -59,6 +59,7 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--basis", choices=BASIS_CHOICES, default="ica")
     p.add_argument("--threshold", "-b", type=float, default=DEFAULT_THRESHOLD, help="Pre-SiLU threshold b in sigma units (default: 0.0)")
     p.add_argument("--q-gate", action="store_true", help="Triply gated attention (condition S): pre-norm SiLU on queries too")
+    p.add_argument("--no-pin-q", action="store_true", help="Do not zero-mean-pin queries when --q-gate is set (keeps keys pinned)")
     p.add_argument("--positive-q-gain", action="store_true", help="Constrain q_gain > 0 after every optimizer step")
     p.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     p.add_argument("--ref-steps", type=int, default=None, help="Fixed reference horizon for 2%% warmup & 75%% 1/sqrt(t) decay (default: --steps)")
@@ -178,6 +179,7 @@ def main(argv: list[str] | None = None) -> None:
             basis=args.basis,
             threshold=args.threshold,
             q_gate=args.q_gate,
+            pin_q=not args.no_pin_q,
             positive_q_gain=args.positive_q_gain,
             steps=args.steps,
             ref_steps=args.ref_steps,
@@ -231,6 +233,7 @@ def main(argv: list[str] | None = None) -> None:
             basis=args.basis,
             threshold=args.threshold,
             q_gate=args.q_gate,
+            pin_q=not args.no_pin_q,
             positive_q_gain=args.positive_q_gain,
             steps=args.steps,
             ref_steps=args.ref_steps,
