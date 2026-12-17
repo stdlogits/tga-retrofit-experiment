@@ -28,7 +28,7 @@ from .adapter import (
 )
 from .cache import DEFAULT_N_EVAL_E2E, DEFAULT_N_EVAL_LAYER, TeacherCache
 from .dga import DEFAULT_THRESHOLD, DGALayer
-from .ica import make_control_basis
+from .ica import fit_joint_ica_subspace, fit_skew_ica_subspace, make_control_basis
 from .optim import build_optimizers, lr_multiplier, resolve_schedule, set_lr_multiplier
 from .paths import SUMMARY, ica_path, model_stem, run_dir
 
@@ -93,12 +93,30 @@ def _load_bases_for_init(
         else:
             ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=cache.dtype).to(device)
             xe = cache.load_x(l, even_idx, device=device)
-            _, ke = ta.qk(xe, apply_norms=True)
+            qe, ke = ta.qk(xe, apply_norms=True)
             ke = ke[:, cache.skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
-            out[l] = [
-                make_control_basis(ke[:, g], kind, seed=100 * l + g)
-                for g in range(sp.kv_heads)
-            ]
+            if kind == "skew-ica":
+                out[l] = [
+                    fit_skew_ica_subspace(ke[:, g], seed=100 * l + g, ica_device=device)
+                    for g in range(sp.kv_heads)
+                ]
+            elif kind == "joint-ica":
+                G = sp.gqa_groups
+                qe_cpu = qe[:, cache.skip:].cpu()
+                out[l] = [
+                    fit_joint_ica_subspace(
+                        qe_cpu[:, :, g * G : (g + 1) * G].reshape(-1, sp.head_dim),
+                        ke[:, g],
+                        seed=100 * l + g,
+                        ica_device=device,
+                    )
+                    for g in range(sp.kv_heads)
+                ]
+            else:
+                out[l] = [
+                    make_control_basis(ke[:, g], kind, seed=100 * l + g)
+                    for g in range(sp.kv_heads)
+                ]
     return out
 
 

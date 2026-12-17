@@ -185,6 +185,171 @@ def fit_ica_subspace(
     }
 
 
+def _orth_optimize(
+    Zk_cpu: Tensor,
+    Zq_cpu: Tensor | None,
+    *,
+    mode: str,
+    seed: int = 0,
+    steps: int = 400,
+    lr: float = 0.15,
+    device: torch.device | None = None,
+) -> Tensor:
+    """Optimize an orthogonal matrix ``R`` ``[r, r]`` via skew-symmetric exponential map + Adam."""
+    dev = device if device is not None else torch.device("cpu")
+    r = Zk_cpu.shape[1]
+    Zk = Zk_cpu.float().to(dev)
+    Zq = None if Zq_cpu is None else Zq_cpu.float().to(dev)
+    R0 = random_orthogonal(r, seed, dtype=torch.float32).to(dev)
+    A = torch.zeros(r, r, device=dev, requires_grad=True)
+    opt = torch.optim.Adam([A], lr=lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-3)
+    for _ in range(steps):
+        opt.zero_grad()
+        S = 0.5 * (A - A.T)
+        Rm = torch.linalg.matrix_exp(S) @ R0
+        Yk = Zk @ Rm.T
+        if mode == "skew":
+            # Direct SiLU energy asymmetry: maximize sum_i (E[silu(y_i)^2] - E[silu(-y_i)^2])^2
+            ep = F.silu(Yk).pow(2).mean(dim=0)
+            em = F.silu(-Yk).pow(2).mean(dim=0)
+            loss = -(ep - em).pow(2).sum()
+        elif mode == "joint":
+            assert Zq is not None
+            Yq = Zq @ Rm.T
+            Ykn = Yk / Yk.std(dim=0, keepdim=True).clamp_min(1e-6)
+            Yqn = Yq / Yq.std(dim=0, keepdim=True).clamp_min(1e-6)
+            lk = (Ykn.abs() + F.softplus(-2.0 * Ykn.abs()) - 0.6931472).mean(dim=0)
+            lq = (Yqn.abs() + F.softplus(-2.0 * Yqn.abs()) - 0.6931472).mean(dim=0)
+            loss = lk.sum() + lq.sum()
+        else:
+            raise ValueError(f"Unknown orth contrast mode {mode!r}")
+        loss.backward()
+        opt.step()
+        sched.step()
+    with torch.no_grad():
+        S = 0.5 * (A - A.T)
+        return _sym_decorrelate((torch.linalg.matrix_exp(S) @ R0).cpu().double())
+
+
+def fit_skew_ica_subspace(
+    X: Tensor,
+    *,
+    seed: int = 0,
+    rank_tol: float = 1e-4,
+    steps: int = 400,
+    lr: float = 0.15,
+    ica_device: torch.device | None = None,
+) -> dict[str, Tensor | int]:
+    """Fit exact-inverse live-subspace SiLU-asymmetry (skew) ICA on rows of ``X`` ``[N, d]``."""
+    Xd = X.cpu().double()
+    n, d = Xd.shape
+    mu = Xd.mean(dim=0)
+    Xc = Xd - mu
+    eigvals, eigvecs = torch.linalg.eigh((Xc.T @ Xc) / max(n - 1, 1))
+    eigvals, eigvecs = eigvals.flip(0), eigvecs.flip(1)
+    rank = max(1, min(d, int((eigvals > rank_tol * eigvals[0].clamp_min(1e-30)).sum().item())))
+
+    U_live, e_live = eigvecs[:, :rank], eigvals[:rank].clamp_min(1e-30)
+    Z = (Xc @ U_live) * e_live.rsqrt()[None, :]
+    R = _orth_optimize(Z, None, mode="skew", seed=seed, steps=steps, lr=lr, device=ica_device)
+
+    W_live = (R * e_live.rsqrt()[None, :]) @ U_live.T
+    A_live = (U_live * e_live.sqrt()[None, :]) @ R.T
+    if rank < d:
+        U_dead = eigvecs[:, rank:]
+        W = torch.cat((W_live, U_dead.T), dim=0)
+        Winv = torch.cat((A_live, U_dead), dim=1)
+    else:
+        W, Winv = W_live, A_live
+
+    y = Xc @ W.T
+    tau = y.std(dim=0)
+    _, skew = moments(y)
+    s = torch.where(skew >= 0.0, 1.0, -1.0).double()
+    if rank < d:
+        tau[rank:] = 1.0
+        s[rank:] = 1.0
+    return {
+        "W": W.cpu(),
+        "Winv": Winv.cpu(),
+        "mu": mu.cpu(),
+        "tau": tau.clamp_min(1e-12).cpu(),
+        "s": s.cpu(),
+        "rank": rank,
+        "n_iter": steps,
+    }
+
+
+def fit_joint_ica_subspace(
+    Q: Tensor,
+    K: Tensor,
+    *,
+    seed: int = 0,
+    rank_tol: float = 1e-4,
+    steps: int = 400,
+    lr: float = 0.15,
+    ica_device: torch.device | None = None,
+) -> dict[str, Tensor | int]:
+    """Fit exact-inverse balanced joint Q+K logcosh ICA on paired ``Q`` ``[Nq, d]`` and ``K`` ``[Nk, d]``.
+
+    Uses the balanced QK pre-transform ``M = Lambda^{1/4} V^T C_K^{-1/2}`` (where
+    ``C_K^{1/2} C_Q C_K^{1/2} = V Lambda V^T``) so ``M K`` and ``M^{-T} Q`` share the identical
+    diagonal covariance ``Lambda^{1/2}``, then optimizes a shared orthogonal ``R`` to maximize
+    joint logcosh non-Gaussianity on both ``K`` and ``Q``.
+    """
+    Kd = K.cpu().double()
+    Qd = Q.cpu().double()
+    nk, d = Kd.shape
+    mu_k = Kd.mean(dim=0)
+    Kc = Kd - mu_k
+    Qc = Qd - Qd.mean(dim=0)
+    eigvals, eigvecs = torch.linalg.eigh((Kc.T @ Kc) / max(nk - 1, 1))
+    eigvals, eigvecs = eigvals.flip(0), eigvecs.flip(1)
+    rank = max(1, min(d, int((eigvals > rank_tol * eigvals[0].clamp_min(1e-30)).sum().item())))
+
+    U_live, e_live = eigvecs[:, :rank], eigvals[:rank].clamp_min(1e-30)
+    Q_adj = (Qc @ U_live) * e_live.sqrt()[None, :]
+    lam, V = torch.linalg.eigh((Q_adj.T @ Q_adj) / max(len(Qd) - 1, 1))
+    lam, V = lam.flip(0).clamp_min(1e-12), V.flip(1)
+
+    M = (lam.pow(0.25)[:, None] * V.T) @ (e_live.rsqrt()[:, None] * U_live.T)
+    MinvT = (lam.pow(-0.25)[:, None] * V.T) @ (e_live.sqrt()[:, None] * U_live.T)
+    M_pinv = (U_live * e_live.sqrt()[None, :]) @ (V * lam.pow(-0.25)[None, :])
+
+    Zk = Kc @ M.T
+    Zq = Qc @ MinvT.T
+    if len(Zq) > len(Zk):
+        Zq = Zq[:: max(1, len(Zq) // len(Zk))][: len(Zk)]
+
+    R = _orth_optimize(Zk, Zq, mode="joint", seed=seed, steps=steps, lr=lr, device=ica_device)
+    W_live = R @ M
+    A_live = M_pinv @ R.T
+    if rank < d:
+        U_dead = eigvecs[:, rank:]
+        W = torch.cat((W_live, U_dead.T), dim=0)
+        Winv = torch.cat((A_live, U_dead), dim=1)
+    else:
+        W, Winv = W_live, A_live
+
+    y = Kc @ W.T
+    tau = y.std(dim=0)
+    _, skew = moments(y)
+    s = torch.where(skew >= 0.0, 1.0, -1.0).double()
+    if rank < d:
+        tau[rank:] = 1.0
+        s[rank:] = 1.0
+    return {
+        "W": W.cpu(),
+        "Winv": Winv.cpu(),
+        "mu": mu_k.cpu(),
+        "tau": tau.clamp_min(1e-12).cpu(),
+        "s": s.cpu(),
+        "rank": rank,
+        "n_iter": steps,
+    }
+
+
 def make_control_basis(
     X: Tensor,
     kind: str,

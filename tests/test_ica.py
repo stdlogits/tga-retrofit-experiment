@@ -3,6 +3,8 @@ import torch
 from dga_retrofit.ica import (
     best_cos,
     fit_ica_subspace,
+    fit_joint_ica_subspace,
+    fit_skew_ica_subspace,
     make_control_basis,
     moments,
     random_orthogonal,
@@ -45,3 +47,22 @@ def test_control_bases_invertible():
         assert err < 1e-11, f"{kind} inverse error {err}"
     neg = make_control_basis(X, "ica-neg", ica_entry=ica_entry)
     assert torch.equal(neg["s"], -ica_entry["s"])
+
+
+def test_skew_and_joint_ica_exact_inverse():
+    torch.manual_seed(2)
+    n, d = 1024, 16
+    s_live = torch.distributions.Exponential(1.0).sample((n, 13))
+    s_live = s_live - s_live.mean(0)
+    S = torch.cat([s_live, torch.ones(n, 3)], dim=1).double()
+    A = random_orthogonal(d, seed=9)
+    K = S @ A.T
+    Q = torch.randn(2 * n, d, dtype=torch.float64)
+
+    sk = fit_skew_ica_subspace(K, seed=0, steps=40)
+    assert sk["rank"] == 13
+    assert (sk["W"] @ sk["Winv"] - torch.eye(d, dtype=torch.float64)).abs().max().item() < 1e-11
+
+    jt = fit_joint_ica_subspace(Q, K, seed=0, steps=40)
+    assert jt["rank"] == 13
+    assert (jt["W"] @ jt["Winv"] - torch.eye(d, dtype=torch.float64)).abs().max().item() < 1e-11
