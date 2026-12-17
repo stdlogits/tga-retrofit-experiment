@@ -100,13 +100,15 @@ def _load_bases_for_init(
                     fit_skew_ica_subspace(ke[:, g], seed=100 * l + g, ica_device=device)
                     for g in range(sp.kv_heads)
                 ]
-            elif kind == "joint-ica":
+            elif kind in ("joint-ica", "skew-joint-ica"):
                 G = sp.gqa_groups
                 qe_cpu = qe[:, cache.skip:].cpu()
+                jmode = "skew-joint" if kind == "skew-joint-ica" else "joint"
                 out[l] = [
                     fit_joint_ica_subspace(
                         qe_cpu[:, :, g * G : (g + 1) * G].reshape(-1, sp.head_dim),
                         ke[:, g],
+                        mode=jmode,
                         seed=100 * l + g,
                         ica_device=device,
                     )

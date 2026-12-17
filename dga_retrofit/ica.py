@@ -222,6 +222,14 @@ def _orth_optimize(
             lk = (Ykn.abs() + F.softplus(-2.0 * Ykn.abs()) - 0.6931472).mean(dim=0)
             lq = (Yqn.abs() + F.softplus(-2.0 * Yqn.abs()) - 0.6931472).mean(dim=0)
             loss = lk.sum() + lq.sum()
+        elif mode == "skew-joint":
+            assert Zq is not None
+            Yq = Zq @ Rm.T
+            Ykn = Yk / Yk.std(dim=0, keepdim=True).clamp_min(1e-6)
+            Yqn = Yq / Yq.std(dim=0, keepdim=True).clamp_min(1e-6)
+            ak = F.silu(Ykn).pow(2).mean(dim=0) - F.silu(-Ykn).pow(2).mean(dim=0)
+            aq = F.silu(Yqn).pow(2).mean(dim=0) - F.silu(-Yqn).pow(2).mean(dim=0)
+            loss = -(ak.abs().sum() + aq.abs().sum())
         else:
             raise ValueError(f"Unknown orth contrast mode {mode!r}")
         loss.backward()
@@ -285,18 +293,19 @@ def fit_joint_ica_subspace(
     Q: Tensor,
     K: Tensor,
     *,
+    mode: str = "joint",
     seed: int = 0,
     rank_tol: float = 1e-4,
     steps: int = 400,
     lr: float = 0.15,
     ica_device: torch.device | None = None,
 ) -> dict[str, Tensor | int]:
-    """Fit exact-inverse balanced joint Q+K logcosh ICA on paired ``Q`` ``[Nq, d]`` and ``K`` ``[Nk, d]``.
+    """Fit exact-inverse balanced joint Q+K ICA on paired ``Q`` ``[Nq, d]`` and ``K`` ``[Nk, d]``.
 
     Uses the balanced QK pre-transform ``M = Lambda^{1/4} V^T C_K^{-1/2}`` (where
     ``C_K^{1/2} C_Q C_K^{1/2} = V Lambda V^T``) so ``M K`` and ``M^{-T} Q`` share the identical
-    diagonal covariance ``Lambda^{1/2}``, then optimizes a shared orthogonal ``R`` to maximize
-    joint logcosh non-Gaussianity on both ``K`` and ``Q``.
+    diagonal covariance ``Lambda^{1/2}``, then optimizes a shared orthogonal ``R`` under either
+    joint ``logcosh`` (``mode="joint"``) or L1 SiLU-energy asymmetry (``mode="skew-joint"``).
     """
     Kd = K.cpu().double()
     Qd = Q.cpu().double()
@@ -322,7 +331,7 @@ def fit_joint_ica_subspace(
     if len(Zq) > len(Zk):
         Zq = Zq[:: max(1, len(Zq) // len(Zk))][: len(Zk)]
 
-    R = _orth_optimize(Zk, Zq, mode="joint", seed=seed, steps=steps, lr=lr, device=ica_device)
+    R = _orth_optimize(Zk, Zq, mode=mode, seed=seed, steps=steps, lr=lr, device=ica_device)
     W_live = R @ M
     A_live = M_pinv @ R.T
     if rank < d:

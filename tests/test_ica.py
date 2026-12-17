@@ -63,6 +63,10 @@ def test_skew_and_joint_ica_exact_inverse():
     assert sk["rank"] == 13
     assert (sk["W"] @ sk["Winv"] - torch.eye(d, dtype=torch.float64)).abs().max().item() < 1e-11
 
-    jt = fit_joint_ica_subspace(Q, K, seed=0, steps=40)
+    jt = fit_joint_ica_subspace(Q, K, mode="joint", seed=0, steps=40)
     assert jt["rank"] == 13
     assert (jt["W"] @ jt["Winv"] - torch.eye(d, dtype=torch.float64)).abs().max().item() < 1e-11
+
+    sj = fit_joint_ica_subspace(Q, K, mode="skew-joint", seed=0, steps=40)
+    assert sj["rank"] == 13
+    assert (sj["W"] @ sj["Winv"] - torch.eye(d, dtype=torch.float64)).abs().max().item() < 1e-11

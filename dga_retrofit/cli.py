@@ -30,7 +30,7 @@ from .interpret import align_checkpoints, interpret_checkpoint
 from .paths import cache_dir, run_dir
 
 DEFAULT_MODEL = "allenai/olmicro-810m-base"
-BASIS_CHOICES = ("ica", "ica-neg", "skew-ica", "joint-ica", "native", "rotated", "whitened-random")
+BASIS_CHOICES = ("ica", "ica-neg", "skew-ica", "joint-ica", "skew-joint-ica", "native", "rotated", "whitened-random")
 
 
 def _parse_layers(spec: str | None) -> list[int] | None:
