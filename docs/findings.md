@@ -458,11 +458,17 @@ Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmi
 | layer | basis | `K` kurt / `\|skew\|` | `Q` kurt / `\|skew\|` | same skew sign | split-half `\|cos\|` |
 |---|---|---:|---:|---:|---:|
 | L3 `kv0` (`r=256`) | **`ica`** | **4.88 / 0.83** | 0.14 / 0.13 | 71.5% | **0.65** |
-| L3 `kv0` | `skew-joint-ica` | 1.27 / 0.62 | **0.51 / 0.16** | **81.2%** | 0.31 |
+| L3 `kv0` | `skew-ica` | 0.88 / 0.34 | 0.14 / 0.13 | 70.7% | 0.41 |
+| L3 `kv0` | `joint-ica` | 1.49 / 0.49 | **0.92 / 0.24** | **82.8%** | 0.44 |
+| L3 `kv0` | `skew-joint-ica` | 1.27 / 0.62 | 0.51 / 0.16 | 81.2% | 0.31 |
 | L11 `kv0` (`r=251`) | **`ica`** | **0.62** / 0.26 | 0.54 / 0.17 | 76.5% | **0.43** |
-| L11 `kv0` | `skew-joint-ica` | 0.25 / **0.30** | **0.57 / 0.21** | **78.1%** | 0.26 |
-| L23 `kv0` (`r=252`) | **`ica`** | **5.16 / 0.93** | 0.30 / 0.24 | **77.4%** | **0.75** |
-| L23 `kv0` | `skew-joint-ica` | 0.59 / 0.41 | **0.65 / 0.26** | 66.3% | 0.24 |
+| L11 `kv0` | `skew-ica` | 0.18 / 0.15 | **0.75 / 0.22** | 63.7% | 0.33 |
+| L11 `kv0` | `joint-ica` | 0.31 / 0.20 | 0.59 / 0.20 | 74.9% | 0.27 |
+| L11 `kv0` | `skew-joint-ica` | 0.25 / **0.30** | 0.57 / 0.21 | **78.1%** | 0.26 |
+| L23 `kv0` (`r=252`) | **`ica`** | **5.16 / 0.93** | 0.30 / 0.24 | 77.4% | **0.75** |
+| L23 `kv0` | `skew-ica` | 0.53 / 0.28 | 0.12 / 0.17 | 55.6% | 0.39 |
+| L23 `kv0` | `joint-ica` | 1.66 / 0.48 | **1.08 / 0.34** | **88.9%** | 0.33 |
+| L23 `kv0` | `skew-joint-ica` | 0.59 / 0.41 | 0.65 / 0.26 | 66.3% | 0.24 |
 
 **Trained canonical TGA (`2k`, `b = 0.0`, `lr = 0.03`, 64-doc e2e) vs. earlier pinned TGA (`4k`) & DGA (`4k`):**
 
@@ -471,10 +477,11 @@ Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmi
 | Qwen DGA `ica` (`4k`) | 0.944 / .189 | **0.0567** | **0.0077 (+0.0042)** | 27–34 | 3.62 (10.7%) | 0.28 (36.2%) | 0/12 | 0.405 / 0.533 | 0.238 / 0.461 |
 | Qwen TGA pinned `ica` (`4k`) | 0.927 / .355 | 0.0882 | 0.0136 (+0.0101) | 31–37 | — | 2.36 (—) | 12/12 | 0.203 / 0.357 | 0.098 / 0.084 |
 | **Qwen TGA canon `ica` (`2k`)** | 1.122 / .248 | 0.0767 | **0.0107** (+0.0076) | **28–34** | **3.67 (11.0%)** | 1.14 (**2.1%**) | **0/12** | 0.407 / **0.575** | 0.411 / **0.555** |
-| Qwen TGA canon `skew-joint` (`2k`) | **0.654 / .126** | **0.0761** | 0.0108 (**+0.0074**) | 31–35 | 3.08 (11.9%) | **1.26** (2.3%) | **0/12** | **0.462** / 0.479 | **0.443** / 0.450 |
+| Qwen TGA canon `joint-ica` (`2k`) | 1.051 / .209 | 0.0762 | 0.0108 (+0.0075) | 29–34 | 3.38 (11.4%) | **1.38** (2.4%) | **0/12** | **0.489** / 0.507 | 0.441 / 0.481 |
+| Qwen TGA canon `skew-joint` (`2k`) | **0.654 / .126** | **0.0761** | 0.0108 (**+0.0074**) | 31–35 | 3.08 (11.9%) | 1.26 (2.3%) | **0/12** | 0.462 / 0.479 | **0.443** / 0.450 |
 
 - **Canonical TGA (`unpinned Q + q_gain > 0`) transfers cleanly to Qwen3.5-2B:** in half the steps (`2k` vs. `4k`), it eliminates all `12 / 12` twin-key pairs (`12/12 → 0/12`), lifts top-10 init retention 4–6× (`ki 0.098 → 0.411`, `qi 0.084 → 0.555`), keeps `q_negE` escapes down to just `2.1%`, and cuts e2e KL from `0.0136 → 0.0107` (`+0.0101 → +0.0076` Δloss).
-- **Decision on Stage 1 default — keep standard `ica` (`logcosh` FastICA) as default:** while `skew-joint-ica` slashes untrained Qwen TGA init KL nearly in half (`1.122 → 0.654`, e2e `0.248 → 0.126`), balanced Q+K weighting dilutes Qwen's super-heavy-tailed `L3`/`L23` keys (`K kurt 4.88/5.16 → 1.27/0.59`, `split-half 0.65/0.75 → 0.31/0.24`), and after `2k` steps final KL ties (`0.0761` vs. `0.0767`) while `ica` finishes with sharper keys (`k_kurt 3.67` vs. `3.08`, tighter `key PR 28–34` vs. `31–35`) and higher `cos(q, init)` (`0.575` vs. `0.479`). `skew-joint-ica` remains available via `--basis skew-joint-ica` for low-init-KL or higher-`q_kurt` experiments.
+- **Decision on Stage 1 default — keep standard `ica` (`logcosh` FastICA) as default:** `joint-ica` outperforms `skew-joint-ica` on Qwen (`k_kurt 3.38` vs. `3.08`, highest `q_kurt = 1.38`, `ki = 0.489`, crisp pairs such as `L15 kv0 c79` *eligible/qualified ← young/teenager/novice* and `c81` *here/blog ← our/我们的*), while `skew-joint-ica` slashes untrained Qwen TGA init KL nearly in half (`1.122 → 0.654`). Still, balanced Q+K weighting dilutes Qwen's super-heavy-tailed `L3`/`L23` keys (`split-half 0.65/0.75 → 0.33–0.44`), and after `2k` steps final KL ties across all three (`0.0761–0.0767`) while standard `ica` finishes with the sharpest keys (`k_kurt 3.67`, `key PR 28–34`) and highest `cos(q, init)` (`0.575`). All alternative bases remain available via `--basis`.
 
 ---
 
