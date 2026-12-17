@@ -8,7 +8,7 @@ Olmicro, Gemma 4, GPT-NeoX/Pythia) without branching on model names:
   or fused QKV projections), QK norm scales/shapes, RoPE width, scaling factor, and sliding window.
 - Computes exact teacher attention log-probabilities ``lp_T`` and pre-RoPE keys from cached layer
   inputs ``x`` and shared ``position_embeddings``.
-- Provides a clean context manager to swap student ``DGALayer`` modules into the loaded model for
+- Provides a clean context manager to swap student ``TGALayer`` modules into the loaded model for
   fast batched BF16 end-to-end evaluation and activation collection (using native fused SDPA).
 """
 
@@ -396,7 +396,7 @@ class ModelAdapter:
 
     @contextmanager
     def patch_students(self, students: dict[int, nn.Module], observer=None):
-        """Temporarily replace target attention layers' forward pass with student ``DGALayer`` Q/K computation.
+        """Temporarily replace target attention layers' forward pass with student ``TGALayer`` Q/K computation.
 
         Preserves exact frozen V, output gate, ``o_proj``, and Hugging Face return tuple structure.
         If ``observer`` is given, calls ``observer(layer, x, q, k, z)`` per layer during the forward pass.

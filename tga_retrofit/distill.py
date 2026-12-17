@@ -1,11 +1,12 @@
-"""Stage 3 — Fast cached local distillation and evaluation for pre-norm SiLU DGA (NoPE).
+"""Stage 3 — Fast cached local distillation and evaluation for pre-norm SiLU TGA/DGA (NoPE).
 
 Trains every target attention layer locally against the frozen teacher's attention probabilities
 ``KL(A_T || A_S)`` directly from ``TeacherCache`` using packed-bucket ``NorMuonH`` (Hyperball on
 ``q_proj``/``k_proj``) + ``NAdam`` (on ``q_gain``) under the ``pretrain-experiment`` WSD+rsqrt
 schedule (2% warmup and ``1/sqrt(t)`` decay past 75% of ``ref_steps``, plus 25% ``1 - sqrt(u)``
-cooldown to 0). After distillation, ``freeze()`` folds pinning stats and threshold ``b`` (default
-``0.0``) into ``(k_proj_frozen, k_bias_frozen)``.
+cooldown to 0). Defaults to canonical TGA (condition ``S``: unpinned Q SiLU with ``q_gain > 0`` +
+pinned K SiLU at ``b = 0.0``). After distillation, ``freeze()`` folds key pinning stats and ``b``
+into ``(k_proj_frozen, k_bias_frozen)``.
 """
 
 from __future__ import annotations
@@ -27,10 +28,10 @@ from .adapter import (
     parse_dtype,
 )
 from .cache import DEFAULT_N_EVAL_E2E, DEFAULT_N_EVAL_LAYER, TeacherCache
-from .dga import DEFAULT_THRESHOLD, DGALayer
 from .ica import fit_joint_ica_subspace, fit_skew_ica_subspace, make_control_basis
 from .optim import build_optimizers, lr_multiplier, resolve_schedule, set_lr_multiplier
 from .paths import SUMMARY, ica_path, model_stem, run_dir
+from .tga import DEFAULT_THRESHOLD, TGALayer
 
 DEFAULT_LR = 3e-2
 DEFAULT_BATCH_SIZE = 16
@@ -54,8 +55,8 @@ def pr_abs(w: Tensor) -> Tensor:
     return a.sum(dim=-1).square() / a.square().sum(dim=-1).clamp_min(1e-30)
 
 
-def dga_work_pr(lp: Tensor, q: Tensor, k: Tensor, scaling: float, skip: int) -> float:
-    """Mean query work participation ratio over channels in a DGA layer."""
+def tga_work_pr(lp: Tensor, q: Tensor, k: Tensor, scaling: float, skip: int) -> float:
+    """Mean query work participation ratio over channels in a TGA/DGA layer."""
     A = lp.exp()
     B, H, T, HD = q.shape
     KV = k.shape[1]
@@ -78,7 +79,7 @@ def _load_bases_for_init(
     if kind in ("ica", "ica-neg"):
         p = ica_path(cache.model_id, cache.seq_len)
         if not p.exists():
-            raise FileNotFoundError(f"ICA basis not found at {p}; run `dga-retrofit ica` first")
+            raise FileNotFoundError(f"ICA basis not found at {p}; run `tga-retrofit ica` first")
         ica_data = torch.load(p, weights_only=False)["bases"]
 
     out: dict[int, list[dict[str, Tensor | int]]] = {}
@@ -126,7 +127,7 @@ def _load_bases_for_init(
 def evaluate_local(
     cache: TeacherCache,
     teachers: dict[int, TeacherAttention],
-    students: dict[int, DGALayer],
+    students: dict[int, TGALayer],
     masks: dict[int, Tensor],
     ropes: dict[int, tuple[Tensor | None, Tensor | None]],
     init_weights: dict[int, tuple[Tensor, Tensor]],
@@ -161,7 +162,7 @@ def evaluate_local(
             a["zmean"] += zv.mean().item() * bs
             a["zstd"] += zv.std().item() * bs
             a["key_pr"] += pr_rows(k_s[:, :, skip:]).mean().item() * bs
-            a["work_pr"] += dga_work_pr(lp_s, q_s, k_s, student.spec.scaling, skip) * bs
+            a["work_pr"] += tga_work_pr(lp_s, q_s, k_s, student.spec.scaling, skip) * bs
             a["n"] += bs
 
     layer_metrics = {}
@@ -200,7 +201,7 @@ def evaluate_local(
 def evaluate_e2e(
     adapter: ModelAdapter,
     cache: TeacherCache,
-    students: dict[int, DGALayer],
+    students: dict[int, TGALayer],
     teacher_logps: list[Tensor] | None,
     *,
     n_eval: int = DEFAULT_N_EVAL_E2E,
@@ -237,7 +238,7 @@ def evaluate_e2e(
     return {"kl": kl_sum / max(1, count), "dloss": dl_sum / max(1, count), "secs": time.time() - t0}, teacher_logps
 
 
-def _layer_step(student: DGALayer, x: Tensor, lp_t: Tensor, mask: Tensor, skip: int) -> Tensor:
+def _layer_step(student: TGALayer, x: Tensor, lp_t: Tensor, mask: Tensor, skip: int) -> Tensor:
     lp_s = student.attn_logp(x, mask, return_all=False)
     return kl_rows(lp_t, lp_s)[..., skip:].mean()
 
@@ -251,7 +252,7 @@ def distill(
     run_name: str | None = None,
     basis: str = "ica",
     threshold: float = DEFAULT_THRESHOLD,
-    q_gate: bool = False,
+    q_gate: bool = True,
     steps: int = DEFAULT_STEPS,
     ref_steps: int | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
@@ -266,12 +267,12 @@ def distill(
     seed: int = 0,
     log=print,
 ) -> Path:
-    """Stages 2 + 3: absorb ICA into NoPE pre-norm SiLU DGA/TGA layers and locally distill."""
+    """Stages 2 + 3: absorb ICA into NoPE pre-norm SiLU TGA/DGA layers and locally distill."""
     device = torch.device(device_name) if device_name else default_device()
     compute_dtype = parse_dtype(dtype_name, device)
     effective_ref = steps if ref_steps is None else ref_steps
     warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=effective_ref)
-    gate_tag = "tga_" if q_gate else ""
+    gate_tag = "" if q_gate else "dga_"
     name = run_name or f"{gate_tag}{basis}_b{threshold:+.1f}_s{steps}"
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -287,7 +288,7 @@ def distill(
 
     bases = _load_bases_for_init(cache, basis, device)
     teachers: dict[int, TeacherAttention] = {}
-    students: dict[int, DGALayer] = {}
+    students: dict[int, TGALayer] = {}
     masks: dict[int, Tensor] = {}
     ropes: dict[int, tuple[Tensor | None, Tensor | None]] = {}
     init_weights: dict[int, tuple[Tensor, Tensor]] = {}
@@ -298,7 +299,7 @@ def distill(
         masks[l] = causal_mask(cache.seq_len, device, sliding_window=sp.sliding_window)
         ropes[l] = cache.rope_on(l, device)
         ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=compute_dtype).to(device)
-        st = DGALayer.from_teacher_and_basis(
+        st = TGALayer.from_teacher_and_basis(
             sp, cache.teacher_weights[l], bases[l], threshold=threshold, q_gate=q_gate
         ).to(device)
         x_cal = cache.load_x(l, calib_batch, device=device)

@@ -1,11 +1,11 @@
-"""Unified CLI for the four-stage DGA retrofit pipeline.
+"""Unified CLI for the four-stage TGA retrofit pipeline.
 
-    dga-retrofit cache     ...   # Stage 0: build reusable BF16 teacher layer-input cache
-    dga-retrofit ica       ...   # Stage 1: fit full-head live-subspace ICA rotation per KV head
-    dga-retrofit distill   ...   # Stage 2+3: absorb ICA, remove RoPE + add key SiLU, locally distill
-    dga-retrofit interpret ...   # Stage 4: collect unit activations/events & S/R-lens reads
-    dga-retrofit pipeline  ...   # Run all four stages end-to-end
-    dga-retrofit align     ...   # Compare learned units across two checkpoints
+    tga-retrofit cache     ...   # Stage 0: build reusable BF16 teacher layer-input cache
+    tga-retrofit ica       ...   # Stage 1: fit full-head live-subspace ICA rotation per KV head
+    tga-retrofit distill   ...   # Stage 2+3: absorb ICA, remove RoPE + add Q/K SiLU, locally distill
+    tga-retrofit interpret ...   # Stage 4: collect unit activations/events & S/R-lens reads
+    tga-retrofit pipeline  ...   # Run all four stages end-to-end
+    tga-retrofit align     ...   # Compare learned units across two checkpoints
 """
 
 from __future__ import annotations
@@ -23,11 +23,11 @@ from .cache import (
     TeacherCache,
     build_cache,
 )
-from .dga import DEFAULT_THRESHOLD
 from .distill import DEFAULT_BATCH_SIZE, DEFAULT_LR, DEFAULT_STEPS, distill
 from .ica import fit_model_ica
 from .interpret import align_checkpoints, interpret_checkpoint
 from .paths import cache_dir, run_dir
+from .tga import DEFAULT_THRESHOLD
 
 DEFAULT_MODEL = "allenai/olmicro-810m-base"
 BASIS_CHOICES = ("ica", "ica-neg", "skew-ica", "joint-ica", "skew-joint-ica", "native", "rotated", "whitened-random")
@@ -58,7 +58,7 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--name", default=None, help="Run name (default: derived from basis/threshold/steps)")
     p.add_argument("--basis", choices=BASIS_CHOICES, default="ica")
     p.add_argument("--threshold", "-b", type=float, default=DEFAULT_THRESHOLD, help="Pre-SiLU threshold b in sigma units (default: 0.0)")
-    p.add_argument("--q-gate", action="store_true", help="Triply gated attention (condition S): unpinned Q SiLU (q_gain > 0) + pinned K SiLU")
+    p.add_argument("--no-q-gate", action="store_true", help="Key-only DGA (condition s): disable query SiLU gate and q_gain > 0")
     p.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     p.add_argument("--ref-steps", type=int, default=None, help="Fixed reference horizon for 2%% warmup & 75%% 1/sqrt(t) decay (default: --steps)")
     p.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
@@ -73,8 +73,8 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="dga-retrofit",
-        description="Retrofit Doubly Gated Attention (NoPE + pre-norm key SiLU) into pretrained transformers.",
+        prog="tga-retrofit",
+        description="Retrofit Triply Gated Attention (NoPE + pre-norm Q+K SiLU) into pretrained transformers.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -99,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ica.add_argument("--overwrite", action="store_true")
 
     # --- distill
-    p_dist = sub.add_parser("distill", help="Stages 2+3: NoPE + pre-norm key SiLU + local distillation.")
+    p_dist = sub.add_parser("distill", help="Stages 2+3: NoPE + pre-norm Q+K SiLU + local distillation.")
     _add_common(p_dist)
     _add_distill_args(p_dist)
 
@@ -176,7 +176,7 @@ def main(argv: list[str] | None = None) -> None:
             run_name=args.name,
             basis=args.basis,
             threshold=args.threshold,
-            q_gate=args.q_gate,
+            q_gate=not args.no_q_gate,
             steps=args.steps,
             ref_steps=args.ref_steps,
             batch_size=args.batch_size,
@@ -228,7 +228,7 @@ def main(argv: list[str] | None = None) -> None:
             run_name=args.name,
             basis=args.basis,
             threshold=args.threshold,
-            q_gate=args.q_gate,
+            q_gate=not args.no_q_gate,
             steps=args.steps,
             ref_steps=args.ref_steps,
             batch_size=args.batch_size,

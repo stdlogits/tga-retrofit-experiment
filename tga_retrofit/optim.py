@@ -1,4 +1,4 @@
-"""NorMuonH (Hyperball) + NAdam optimizer stack and WSD+rsqrt schedule for DGA retrofitting.
+"""NorMuonH (Hyperball) + NAdam optimizer stack and WSD+rsqrt schedule for TGA retrofitting.
 
 Matches ``pretrain-experiment``'s authoritative recipe:
 - ``NorMuonH`` updates the 2D attention projection matrices (``q_proj``, ``k_proj``) in packed shape
@@ -311,12 +311,12 @@ class NAdam(torch.optim.Optimizer):
         return loss
 
 
-def build_optimizers(dga_layers: dict[int, torch.nn.Module], *, lr: float = 3e-2) -> list[torch.optim.Optimizer]:
+def build_optimizers(layers: dict[int, torch.nn.Module], *, lr: float = 3e-2) -> list[torch.optim.Optimizer]:
     """Build the authoritative NorMuonH + NAdam stack (call before casting working weights to BF16)."""
     matrices = []
     gains = []
-    for l in sorted(dga_layers):
-        mod = dga_layers[l]
+    for l in sorted(layers):
+        mod = layers[l]
         matrices.extend([mod.q_proj, mod.k_proj])
         gains.append(mod.q_gain)
         if mod.q_bias is not None:

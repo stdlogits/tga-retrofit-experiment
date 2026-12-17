@@ -76,7 +76,7 @@ class TeacherCache:
         self.dir = Path(directory)
         meta_path = self.dir / "meta.json"
         if not meta_path.exists():
-            raise FileNotFoundError(f"No teacher cache found at {self.dir} (run `dga-retrofit cache` first)")
+            raise FileNotFoundError(f"No teacher cache found at {self.dir} (run `tga-retrofit cache` first)")
         self.meta = json.loads(meta_path.read_text())
         self.model_id: str = self.meta["model_id"]
         self.seq_len: int = self.meta["seq_len"]

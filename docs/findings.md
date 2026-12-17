@@ -1,15 +1,15 @@
 # Findings
 
-Measured results for retrofitting Doubly Gated Attention (DGA: NoPE + pre-norm key SiLU, condition `s`) and Triply
-Gated Attention (TGA: `--q-gate`, condition `S`, adding an unpinned pre-norm query SiLU with `q_gain > 0`) into
-pretrained transformers.
+Measured results for retrofitting **Triply Gated Attention (TGA)** (default, condition `S`: NoPE + unpinned pre-norm
+query SiLU with `q_gain > 0` + pinned pre-norm key SiLU) and key-only **Doubly Gated Attention (DGA)** (`--no-q-gate`,
+condition `s`) into pretrained transformers.
 
 Section 1 records the exploratory post-norm baseline carried over from neuron-lens's `qk-basis` exploration
 (`data/summary/baseline_qwen3.5-2b_*.{md,json}`), which established the viability of key-gate retrofitting and the
 design constraints (ICA initialization, pinned operating point, local distillation, NoPE). Sections 2–5 develop and
 ratify the standardized pre-norm key-SiLU (`s`, `b = 0.0`) pipeline; Section 6 develops and ratifies canonical TGA
-(`S`, unpinned Q + `q_gain > 0` + pinned K); Section 7 ablates Stage 1 basis alternatives across both architectures and
-models.
+(`S`, unpinned Q + `q_gain > 0` + pinned K, `lr = 0.03`) as the default architecture; Section 7 ablates Stage 1 basis
+alternatives across both architectures and models.
 
 ---
 
@@ -405,7 +405,7 @@ Direct inspection of `cards_olmicro-810m-base_tga_b+0.0_s4000_ref2k.md` and `car
 | TGA **unpinned `q`, free `q_gain`** | 0.03 | **0.0601** | **0.0043 (+0.0039)** | 99.1% | 0.98 | 0.84 | — | **0 / 24** | 11.2% | 0.428 / 0.683 |
 | TGA unpinned `k` + `q`, `q_gain > 0` *(escaped)* | 0.03 | 0.0146 | 0.0008 (+0.0009) | ~100% | 0.54 | 0.98 | — | — | — | *(K: `rate=1.000`, `+3.11σ`, `key PR=60–76`)* |
 
-*(2k Olmicro LR screens: pinned `q_gain > 0` peaks at `lr = 0.05` [`0.1067` vs. `0.1084` @ `0.03`, `0.1096` @ `0.08`; `b = -1.0` gives `0.0425 / 0.0030`]; unpinned `q_gain > 0` peaks at `lr = 0.03` [`0.0659` vs. `0.0663` @ `0.05`].)*
+*(2k Olmicro LR screens: pinned `q_gain > 0` peaks at `lr = 0.05` [`0.1067` vs. `0.1084` @ `0.03`, `0.1096` @ `0.08`; `b = -1.0` gives `0.0425 / 0.0030`]; canonical unpinned-Q `q_gain > 0` forms a clean U-curve peaking at **`lr = 0.03`**: `0.0725` @ `0.01` [e2e `0.0049`], `0.0669` @ `0.02` [`0.0045`], **`0.0659` @ `0.03` [`0.0045`]**, `0.0663` @ `0.05` [`0.0045`, `max q_gain` rising `17.9 → 21.9`].)*
 
 Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmicro-810m-base_tga_posqg_b+0.0_s4000_ref2k.md`, `cards_olmicro-810m-base_tga_unpinq_posqg_s4000_ref2k.md`):
 
@@ -414,7 +414,8 @@ Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmi
 3. **Unpinning `q` (`--no-pin-q`) eliminates all 24 / 24 twin-key pairs (`24/24 → 0/24`), slashes KL (`0.0993 → 0.0601`, e2e `0.0079 → 0.0043`), lifts top-10 ICA retention above DGA (`cos(k,0) = 0.431`, `cos(q,0) = 0.689`), and makes `q_gain < 0` vanish even without `--positive-q-gain` (`0.1%`, `min = -0.26`) — but opens two classic SiLU escapes on `q`:**
    - **Global positive drift toward linear:** median pre-SiLU `mean/std` drifts to `+0.95σ` (`q_rate` median `0.84`, `pos-tok PR` rises `13.6% → 24.3%`, e.g. `L4 kv0 c84` at `rate = 0.94`, `L14 kv1 c62` at `rate = 0.98`), trading away much of TGA's query sparsity.
    - **SiLU negative-lobe sign-flip escape on repulsive queries:** under `q_gain > 0`, a small subset of repulsive channels (`L4 kv0 c21` `qg = +23.36`, `L9 kv0 c117` `qg = +13.41`) shift `q_pre` to `-0.64 ± 0.28` (`rate = 0.01`) so 99% of tokens sit in SiLU's `(-0.278, 0)` negative trough, then multiply by `q_gain = +13..+23` to synthesize a full-strength negative query (`q_eff rms = 4.2`) while staying strictly `q_gain > 0`.
-4. **Pinning `k` remains mandatory under TGA:** leaving both `k` and `q` unpinned triggers a total softmax shift escape (`K` median `mean/std = +3.11σ`, `rate = 1.000`, `key PR = 60–76`, `k_kurt = 0.48`, dragging `Q` to `+1.87σ`, `rate = 0.980`, `q_gain` median `7.39` / max `61.50`, `layer KL = 0.0146`, `e2e KL = 0.0008`), because softmax's shift invariance on keys holds for any query gate. **Unpinned `q` + `q_gain > 0` + pinned `k` (`b = 0.0`, `lr = 0.03`) is therefore ratified as the single canonical `--q-gate` TGA path**, and the intermediate dials (`--no-pin-q`, `--positive-q-gain`) are removed.
+4. **Pinning `k` remains mandatory under TGA:** leaving both `k` and `q` unpinned triggers a total softmax shift escape (`K` median `mean/std = +3.11σ`, `rate = 1.000`, `key PR = 60–76`, `k_kurt = 0.48`, dragging `Q` to `+1.87σ`, `rate = 0.980`, `q_gain` median `7.39` / max `61.50`, `layer KL = 0.0146`, `e2e KL = 0.0008`), because softmax's shift invariance on keys holds for any query gate.
+5. **Ratified as the default architecture (with key-only DGA as `--no-q-gate`):** direct key audits on both models confirm canonical TGA has **0.00% escaped keys** — with *lower* key negative-lobe energy (`7.4%` vs. `8.6%` Olmicro; `6.8%` vs. `8.7%` Qwen3.5-2B) and half as many negatively-skewed keys on Qwen (`9.1%` vs. `19.7%`) — while turning `95–98%` of queries from two-sided near-Gaussian (`q_kurt ≈ 0.2`) into clean one-sided units (`99%` positive energy, higher `cos(k, q)` and top-10 retention on both models) at the exact same `lr = 0.03` optimum. **Unpinned `q` (`q_gain > 0`) + pinned `k` (`b = 0.0`, `lr = 0.03`) is therefore ratified as the default architecture (`tga-retrofit`)**, and the intermediate dials (`--no-pin-q`, `--positive-q-gain`) are removed.
 
 ---
 
@@ -491,11 +492,11 @@ Three sharp mechanistic findings emerge from direct unit inspection (`cards_olmi
 
 ## 8. Synthesis and parked next steps
 
-### Current ratified retrofitting technique
+### Current ratified retrofitting technique (`tga-retrofit`)
 
 - **Stage 1 (Basis):** full-head live-subspace `logcosh` FastICA (`--basis ica`, skew-oriented, exact invertible nullspace completion).
-- **Stage 2+3 (Distillation):** ICA absorbed into `W_q`/`W_k`, RoPE removed (NoPE), pinned pre-norm key SiLU at **`b = 0.0`** (`k = rms_normalize(silu(pin(W_k x)))`), and either linear `HeadRMSNorm` queries (**DGA**, default, condition `s`) or unpinned pre-norm query SiLU with **`q_gain > 0`** projected after every step (**canonical TGA**, `--q-gate`, condition `S`). Trained locally on forward attention KL `KL(A_T || A_S)` with `NorMuonH` (Hyperball on `W_q`, `W_k`) + `NAdam` (on `q_gain`), `lr = 0.03`, `B = 16`, unclipped, under `pretrain-experiment`'s WSD+`rsqrt` schedule (`2%` warmup and `1/sqrt(t)` decay past `75%` of `--ref-steps`, plus `25%` `1 - sqrt(u)` cooldown to 0).
-- **Export (`freeze()`):** folds key `(pin_mean, pin_var, b)` into `(k_proj_frozen, k_bias_frozen)` with zero loss to 4 decimal places, leaving pure condition-`s`/`S` inference with no extra basis matrices or runtime pinning ops.
+- **Stage 2+3 (Distillation):** ICA absorbed into `W_q`/`W_k`, RoPE removed (NoPE), **canonical TGA (default, condition `S`)**: pinned pre-norm key SiLU at **`b = 0.0`** (`k = rms_normalize(silu(pin(W_k x)))`) + unpinned pre-norm query SiLU (`q = rms_normalize(silu(W_q x)) * q_gain`) with **`q_gain > 0`** projected after every step (pass `--no-q-gate` for key-only DGA, condition `s`). Trained locally on forward attention KL `KL(A_T || A_S)` with `NorMuonH` (Hyperball on `W_q`, `W_k`) + `NAdam` (on `q_gain`), **`lr = 0.03`**, `B = 16`, unclipped, under `pretrain-experiment`'s WSD+`rsqrt` schedule (`2%` warmup and `1/sqrt(t)` decay past `75%` of `--ref-steps`, plus `25%` `1 - sqrt(u)` cooldown to 0).
+- **Export (`freeze()`):** folds key `(pin_mean, pin_var, b)` into `(k_proj_frozen, k_bias_frozen)` with zero loss to 4 decimal places, leaving pure condition-`S` inference with no extra basis matrices or runtime pinning ops.
 
 ### Cross-run comparison (full head gated under NoPE)
 

@@ -1,6 +1,6 @@
 import torch
 
-from dga_retrofit.ica import (
+from tga_retrofit.ica import (
     best_cos,
     fit_ica_subspace,
     fit_joint_ica_subspace,

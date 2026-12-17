@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 
-from dga_retrofit.adapter import AttnSpec, TeacherAttention, apply_rope, causal_mask
+from tga_retrofit.adapter import AttnSpec, TeacherAttention, apply_rope, causal_mask
 
 
 def test_teacher_attention_per_head_and_full_proj_norms():

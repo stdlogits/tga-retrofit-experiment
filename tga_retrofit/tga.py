@@ -1,9 +1,10 @@
-"""Stage 2 — Pre-norm SiLU DGA (condition ``s``) and canonical TGA (condition ``S``) layer (NoPE).
+"""Stage 2 — Pre-norm SiLU Triply Gated Attention (TGA, condition ``S``, default) and DGA (condition ``s``) layer (NoPE).
 
 Absorbs the Stage 1 ICA rotation directly into ``W_k`` and ``W_q`` at initialization, removes RoPE
-(NoPE), applies pinned pre-norm SiLU on the keys followed by weightless RMSNorm (matching
-``pretrain-experiment`` condition ``s``), and gives queries either a per-head ``HeadRMSNorm`` (DGA)
-or an unpinned pre-norm SiLU + ``HeadRMSNorm`` with ``q_gain > 0`` (canonical TGA, ``q_gate=True``).
+(NoPE), applies pinned pre-norm SiLU on the keys followed by weightless RMSNorm, and gives queries
+either an unpinned pre-norm SiLU + ``HeadRMSNorm`` with ``q_gain > 0`` (canonical TGA, default,
+``q_gate=True``, matching ``pretrain-experiment`` condition ``S``) or a linear ``HeadRMSNorm``
+(key-only DGA, ``q_gate=False``, condition ``s``).
 
 During distillation (``frozen=False``):
     k_raw = F.linear(x, k_proj).view(B, T, K, HD)
@@ -85,15 +86,15 @@ def absorb_ica_weights(
     return Wq_init, Wk_init, bq_init
 
 
-class DGALayer(nn.Module):
-    """Pre-norm SiLU DGA (``s``, key gate) or TGA (``S``, ``q_gate=True``, Q+K gate), NoPE."""
+class TGALayer(nn.Module):
+    """Pre-norm SiLU TGA (``S``, default ``q_gate=True``: unpinned Q + pinned K) or key-only DGA (``s``), NoPE."""
 
     def __init__(
         self,
         spec: AttnSpec,
         *,
         threshold: float = DEFAULT_THRESHOLD,
-        q_gate: bool = False,
+        q_gate: bool = True,
         pin_eps: float = PIN_EPS,
         norm_eps: float | None = None,
     ):
@@ -126,8 +127,8 @@ class DGALayer(nn.Module):
         bases_per_kv: list[dict[str, Tensor | int]],
         *,
         threshold: float = DEFAULT_THRESHOLD,
-        q_gate: bool = False,
-    ) -> DGALayer:
+        q_gate: bool = True,
+    ) -> TGALayer:
         layer = cls(spec, threshold=threshold, q_gate=q_gate)
         Wq_init, Wk_init, bq_init = absorb_ica_weights(spec, teacher_w, bases_per_kv)
         with torch.no_grad():
@@ -164,8 +165,8 @@ class DGALayer(nn.Module):
         else:
             q_unit = rms_normalize(q_raw, self.norm_eps).transpose(1, 2)
         z = (k_raw - self.pin_mean) * torch.rsqrt(self.pin_var + self.pin_eps)
-        k_dga = rms_normalize(F.silu(z - self.threshold), self.norm_eps).transpose(1, 2)
-        k_rep = k_dga.repeat_interleave(sp.gqa_groups, dim=1) if sp.gqa_groups > 1 else k_dga
+        k_tga = rms_normalize(F.silu(z - self.threshold), self.norm_eps).transpose(1, 2)
+        k_rep = k_tga.repeat_interleave(sp.gqa_groups, dim=1) if sp.gqa_groups > 1 else k_tga
 
         qh_t, kh_t = teacher.qk(x_calib.to(device), apply_norms=True)
         qt_t = apply_rope(qh_t.transpose(1, 2), cos, sin)
@@ -216,7 +217,7 @@ class DGALayer(nn.Module):
         return (kf - self.pin_mean) * torch.rsqrt(self.pin_var + self.pin_eps)
 
     def qk(self, x: Tensor, *, return_z: bool = False):
-        """Compute NoPE DGA/TGA ``(q, k)`` ``[B, H, T, HD]``, ``[B, KV, T, HD]`` in FP32 (and optionally key pre-SiLU ``z``)."""
+        """Compute NoPE TGA/DGA ``(q, k)`` ``[B, H, T, HD]``, ``[B, KV, T, HD]`` in FP32 (and optionally key pre-SiLU ``z``)."""
         sp = self.spec
         B, T, _ = x.shape
         xm = x.to(self.q_proj.dtype)
@@ -239,7 +240,7 @@ class DGALayer(nn.Module):
         return (q, k, z) if return_z else (q, k)
 
     def attn_logp(self, x: Tensor, mask: Tensor, *, return_all: bool = False):
-        """Compute NoPE DGA log attention probabilities ``[B, H, T, T]`` in FP32 (zero-copy GQA matmul)."""
+        """Compute NoPE TGA/DGA log attention probabilities ``[B, H, T, T]`` in FP32 (zero-copy GQA matmul)."""
         sp = self.spec
         q, k, z = self.qk(x, return_z=True)
         B, H, T, HD = q.shape
@@ -255,10 +256,10 @@ class DGALayer(nn.Module):
         return (lp, q, k, z) if return_all else lp
 
     @torch.no_grad()
-    def freeze(self) -> DGALayer:
+    def freeze(self) -> TGALayer:
         """Return a frozen copy with key pinning stats and ``threshold`` folded into ``(k_proj, k_bias_frozen)``."""
         sp = self.spec
-        out = DGALayer(
+        out = TGALayer(
             sp,
             threshold=self.threshold,
             q_gate=self.q_gate,
@@ -303,7 +304,7 @@ class DGALayer(nn.Module):
         }
 
     @classmethod
-    def from_checkpoint_state(cls, spec: AttnSpec, state: dict, *, frozen: bool = True) -> DGALayer:
+    def from_checkpoint_state(cls, spec: AttnSpec, state: dict, *, frozen: bool = True) -> TGALayer:
         layer = cls(
             spec,
             threshold=float(state["threshold"]),

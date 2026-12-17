@@ -2,7 +2,7 @@
 
 Depends strictly on the ``neuron_lens`` package (never on ``neuron-lens/scripts/``).
 
-Because the standardized pre-norm SiLU DGA architecture absorbs the ICA basis directly into
+Because the standardized pre-norm SiLU TGA/DGA architecture absorbs the ICA basis directly into
 ``q_proj`` and ``k_proj`` (and folds pinning stats into ``k_proj_frozen``/``k_bias_frozen``), each
 channel ``(layer, kv_head, c)`` IS a query neuron directly:
 - Its key read covector at attention input is row ``g*HD + c`` of ``k_proj`` (times ``γ_in``).
@@ -27,9 +27,9 @@ from torch import Tensor
 
 from .adapter import AttnSpec, ModelAdapter, causal_mask, default_device, parse_dtype
 from .cache import TeacherCache
-from .dga import DGALayer
 from .distill import pr_abs, pr_rows
 from .paths import SUMMARY, model_stem
+from .tga import TGALayer
 
 
 def _readout_tables(model_id: str, dev: torch.device) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -106,11 +106,11 @@ def collect_units(
     lm = AutoModelForCausalLM.from_pretrained(model_id, dtype=compute_dtype).to(device).eval().requires_grad_(False)
     adapter = ModelAdapter(model_id, lm, layers=att_layers)
 
-    students: dict[int, DGALayer] = {}
+    students: dict[int, TGALayer] = {}
     masks: dict[int, Tensor] = {}
     for l in att_layers:
         sp = AttnSpec(**ckpt["specs"][l])
-        st = DGALayer.from_checkpoint_state(sp, ckpt["layers"][l], frozen=True).to(device)
+        st = TGALayer.from_checkpoint_state(sp, ckpt["layers"][l], frozen=True).to(device)
         st.cast_working_weights(compute_dtype)
         st.eval()
         students[l] = st
@@ -409,7 +409,7 @@ def render_unit_cards(ckpt: dict, units_data: dict, lens_data: dict) -> str:
     L = [
         f"# Stage 4 Unit Cards: {model_id} — `{cfg['run_name']}`",
         "",
-        (f"Frozen pre-norm SiLU DGA (NoPE), {len(docs)} held-out DCLM docs. "
+        (f"Frozen pre-norm SiLU {'TGA' if cfg.get('q_gate', False) else 'DGA'} (NoPE), {len(docs)} held-out DCLM docs. "
         f"Each featured unit shows its S-lens & R-lens weight reads (trained vs. ICA init, with cosines in the residual "
         f"metric), its top key firings `⟪ ⟫`, and its top attention events `⟦query⟧ → ⟪key⟫`."),
         "",
@@ -545,8 +545,8 @@ def align_checkpoints(
     ]
     for l in layers:
         sp = AttnSpec(**ck_a["specs"][l])
-        st_a = DGALayer.from_checkpoint_state(sp, ck_a["layers"][l], frozen=True).to(dev).eval()
-        st_b = DGALayer.from_checkpoint_state(sp, ck_b["layers"][l], frozen=True).to(dev).eval()
+        st_a = TGALayer.from_checkpoint_state(sp, ck_a["layers"][l], frozen=True).to(dev).eval()
+        st_b = TGALayer.from_checkpoint_state(sp, ck_b["layers"][l], frozen=True).to(dev).eval()
         x = cache.load_x(l, eval_idx, device=dev)
         _, _, za = st_a.qk(x, return_z=True)
         _, _, zb = st_b.qk(x, return_z=True)

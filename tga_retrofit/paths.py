@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = Path(os.environ.get("DGA_RETROFIT_DATA", ROOT / "data"))
+DATA = Path(os.environ.get("TGA_RETROFIT_DATA", ROOT / "data"))
 CACHE = DATA / "cache"
 ICA_DIR = DATA / "ica"
 SUMMARY = DATA / "summary"

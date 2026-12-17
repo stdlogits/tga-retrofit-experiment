@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from dga_retrofit.optim import NAdam, NorMuonH, lr_multiplier, resolve_schedule
+from tga_retrofit.optim import NAdam, NorMuonH, lr_multiplier, resolve_schedule
 
 
 def test_normuonh_hyperball_preserves_radius_and_syncs_bf16():

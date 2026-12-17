@@ -1,9 +1,9 @@
 import torch
 
-from dga_retrofit.adapter import AttnSpec, causal_mask
-from dga_retrofit.dga import DGALayer, absorb_ica_weights
-from dga_retrofit.distill import dga_work_pr
-from dga_retrofit.ica import fit_ica_subspace
+from tga_retrofit.adapter import AttnSpec, causal_mask
+from tga_retrofit.distill import tga_work_pr
+from tga_retrofit.ica import fit_ica_subspace
+from tga_retrofit.tga import TGALayer, absorb_ica_weights
 
 
 def _tiny_spec() -> AttnSpec:
@@ -64,7 +64,7 @@ def test_absorb_ica_preserves_dot_products():
 def test_pin_blocks_constant_offset_escape():
     torch.manual_seed(1)
     sp = _tiny_spec()
-    layer = DGALayer(sp)
+    layer = TGALayer(sp)
     layer.train()
     k_raw = torch.randn(4, 24, sp.kv_heads, sp.head_dim)
     # Large constant channel offset mimicking residual-sink escape
@@ -80,7 +80,7 @@ def test_pin_blocks_constant_offset_escape():
 def test_freeze_matches_eval_exactly():
     torch.manual_seed(2)
     sp = _tiny_spec()
-    layer = DGALayer(sp)
+    layer = TGALayer(sp, q_gate=False)
     with torch.no_grad():
         layer.q_proj.normal_(0, 0.1)
         layer.k_proj.normal_(0, 0.1)
@@ -100,14 +100,15 @@ def test_freeze_matches_eval_exactly():
     assert (k0 - k1).abs().max().item() < 1e-5
     assert (lp0 - lp1).abs().max().item() < 1e-5
 
-    wpr = dga_work_pr(lp1, q1, k1, sp.scaling, skip=4)
+    wpr = tga_work_pr(lp1, q1, k1, sp.scaling, skip=4)
     assert 1.0 <= wpr <= sp.head_dim
 
 
 def test_tga_freeze_and_roundtrip():
     torch.manual_seed(3)
     sp = _tiny_spec()
-    layer = DGALayer(sp, threshold=0.0, q_gate=True)
+    layer = TGALayer(sp, threshold=0.0)
+    assert layer.q_gate is True
     with torch.no_grad():
         layer.q_proj.normal_(0, 0.2)
         layer.k_proj.normal_(0, 0.2)
@@ -126,7 +127,7 @@ def test_tga_freeze_and_roundtrip():
     assert (z0 - z1).abs().max().item() < 1e-5
     assert (lp0 - lp1).abs().max().item() < 1e-5
 
-    restored = DGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=True).eval()
+    restored = TGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=True).eval()
     lp2, q2, k2, _ = restored.attn_logp(x, mask, return_all=True)
     assert (q1 - q2).abs().max().item() < 1e-6
     assert (k1 - k2).abs().max().item() < 1e-6
@@ -135,7 +136,7 @@ def test_tga_freeze_and_roundtrip():
 
 def test_clamp_positive_q_gain():
     sp = _tiny_spec()
-    layer = DGALayer(sp, threshold=0.0, q_gate=True)
+    layer = TGALayer(sp, threshold=0.0)
     with torch.no_grad():
         layer.q_gain.copy_(torch.linspace(-3.0, 3.0, layer.q_gain.numel()).view_as(layer.q_gain))
     layer.clamp_positive_q_gain()
