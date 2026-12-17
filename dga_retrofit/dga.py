@@ -33,6 +33,7 @@ from .adapter import AttnSpec, TeacherAttention, apply_rope
 DEFAULT_THRESHOLD = 0.0
 PIN_MOMENTUM = 0.05
 PIN_EPS = 1e-5
+Q_GAIN_MIN = 1e-4
 
 
 def rms_normalize(x: Tensor, eps: float = 1e-6) -> Tensor:
@@ -210,6 +211,11 @@ class DGALayer(nn.Module):
         self.k_proj.data = self.k_proj.data.to(dtype)
         if self.q_bias is not None:
             self.q_bias.data = self.q_bias.data.to(dtype)
+
+    @torch.no_grad()
+    def clamp_positive_q_gain(self, min_val: float = Q_GAIN_MIN) -> None:
+        """Project ``q_gain`` onto ``[min_val, +inf)`` to keep every channel gain strictly positive."""
+        self.q_gain.data.clamp_min_(min_val)
 
     def _pin(self, raw: Tensor, mean_buf: Tensor | None = None, var_buf: Tensor | None = None) -> Tensor:
         """Standardize ``raw`` ``[B, T, H_or_K, HD]`` in FP32 with gradients through batch stats during training."""

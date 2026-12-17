@@ -142,3 +142,14 @@ def test_tga_pin_and_freeze_equivalence():
     assert (q1 - q2).abs().max().item() < 1e-6
     assert (k1 - k2).abs().max().item() < 1e-6
     assert (lp1 - lp2).abs().max().item() < 1e-6
+
+
+def test_clamp_positive_q_gain():
+    sp = _tiny_spec()
+    layer = DGALayer(sp, threshold=0.0, q_gate=True)
+    with torch.no_grad():
+        layer.q_gain.copy_(torch.linspace(-3.0, 3.0, layer.q_gain.numel()).view_as(layer.q_gain))
+    layer.clamp_positive_q_gain()
+    assert (layer.q_gain > 0).all()
+    assert abs(layer.q_gain.min().item() - 1e-4) < 1e-8
+    assert abs(layer.q_gain.max().item() - 3.0) < 1e-6
