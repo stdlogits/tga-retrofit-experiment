@@ -100,6 +100,42 @@ read alike: one rater pair's key score against the other pair's query score corr
 and .38–.43 for rotated units, against .90–.94 for one side across the pairs; 1–5% of units read clean on one side and
 junk on the other.
 
+## Why a channel's two sides read alike
+
+Nothing in a channel forces its key read and its query read to agree: under NoPE (and at lag 0 under RoPE) the logit is
+`xₜᵀ B xₛ` with `B = W_qᵀ W_k`, and channel c contributes `(u_c·xₜ)(v_c·xₛ)` with unrelated rows u_c, v_c. They agree when
+the head's form is symmetric and positive, a similarity search ("attend to positions like me"): then B's eigenbasis has
+u_c = v_c, and in any dual basis (keys by W, queries by W⁻ᵀ) a query coordinate at a position is a positive-definite
+congruence of the key coordinates there, so each channel's two sides correlate positively.
+
+`like_matches_like.py`, the form in the whitened attention input (median over heads; chance scrambles the pairing):
+
+| | Olmicro-810M | Qwen3.5-2B | Qwen3-1.7B-Base (dense, `dense_form.py`) |
+|---|---:|---:|---:|
+| symmetric share ‖sym B‖²/‖B‖² (chance) | .80 (.51) | .75 (.50) | .66 (.51) |
+| positive share of the symmetric part (chance) | .79 (.50) | .72 (.50) | .67 (.50) |
+
+Per channel, the token-wise correlation of query coordinate c with key coordinate c at the same position, median over
+channels and heads (share > .5), and of their tuning curves over token types:
+
+| basis | Olmicro token | tuning | Qwen3.5-2B token | tuning |
+|---|---:|---:|---:|---:|
+| native | +.50 (51%) | +.44 | +.30 (25%) | +.23 |
+| rotated | +.50 (51%) | +.44 | +.35 (20%) | +.29 |
+| ICA | +.41 (34%) | +.38 | +.26 (9%) | +.22 |
+| TGA | +.61 (61%) | +.59 | +.44 (44%) | +.42 |
+
+A rotation keeps the alignment (it is the head's), ICA's non-orthogonal unmixing loses some, TGA's training gains some.
+Over the blind units, a channel whose sides tune alike has closer key and query ratings (Spearman with the rating gap
+−.28 ICA, −.43 TGA, −.17 rotated).
+
+`pairs.py`: over heads, symmetry ranks with the attention a query puts on earlier repeats of its own token (off the
+sink and itself; Spearman +.76 Olmicro, +.86 Qwen3.5-2B). By eye, the most symmetric heads are duplicate-token and
+same-entity heads (Olmicro L4 h8, sym .91: *Archambault* → the earlier *Archambault*, *Second,* → *First,*; it also
+puts .86 on itself), and the least symmetric are induction heads (Olmicro L9 h12, sym .62: *or the* → *time*, the
+token after the earlier *the*; *Ty Dolla $* → *ign*; Qwen3.5-2B L15 h7 and L11 h1 the same), whose query reads the
+current token and whose key reads the token before it, so their sides read differently.
+
 ## By eye
 
 - In almost every channel, ICA and TGA alike, the largest single query events go to the document's first token: that
@@ -132,6 +168,8 @@ python analysis/channel_census/legibility.py . data/census/blind_rows.json
 python analysis/channel_census/analyze.py && python analysis/channel_census/join.py
 python analysis/channel_census/contexts.py olmicro-810m-base ica 4:6:62
 python analysis/channel_census/query_side.py qwen3.5-2b
+python analysis/channel_census/like_matches_like.py qwen3.5-2b && python analysis/channel_census/pairs.py qwen3.5-2b
+python analysis/channel_census/dense_form.py Qwen/Qwen3-1.7B-Base
 ```
 
 The census takes 40–90 s a model on Apple-silicon MPS; each refit pair in `stab_n.py` takes about a minute on CPU.
