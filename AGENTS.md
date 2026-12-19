@@ -42,8 +42,9 @@ The canonical four-stage pipeline (`tga-retrofit`, or `python -m tga_retrofit`):
   checkpoint schema (`runs/<model>/<run>/checkpoint.pt`).
 - Compact canonical summaries live in `data/summary/`; caches (`data/cache/`), ICA artifacts (`data/ica/`), and run
   checkpoints (`runs/`) remain untracked.
-- **Privacy:** This repository is private by default. Making it public or pushing to a public remote requires a9's
-  explicit approval.
+- **Public:** This repository is public on GitHub, so a push publishes. Work that might fail the capabilities test
+  (training recipes, scaling fits, new speed work; `pretrain-experiment`'s AGENTS.md has the rules) waits for a9's yes
+  before it lands here.
 - README, docs, and comments name people only by credit handles, with no hosts, machines, or local paths.
 
 ## Runtime & CUDA optimizations
