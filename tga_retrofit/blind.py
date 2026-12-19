@@ -1,6 +1,6 @@
 """Blind legibility test: canonical TGA vs. unretrofitted Stage 1 ICA vs. random rotation.
 
-Mirrors ``neuron-lens/scripts/checks/query_blind.py`` (findings §34) for softmax attention layers:
+Mirrors ``neuron-lens/scripts/checks/qk_blind.py`` (findings §34) for softmax attention layers:
 draws ``--per`` units uniformly over ``(kv_head, channel)`` per attention layer for each of three
 conditions:
 
