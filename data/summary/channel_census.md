@@ -81,6 +81,25 @@ The retrofit's own local attention KL (teacher vs TGA) is .057 (Olmicro) and .06
 7. **A few channels specialize in the sink.** TGA's sink share has median .02, 99th percentile .28–.38, and a handful
    of channels above .7 (Olmicro L9 kv2/kv6, Qwen3.5-2B L11/L15).
 
+## The query side under grouped attention
+
+`query_side.py`: each key channel c of the key-fitted ICA is read by the dual query coordinate c of every query head in
+its group (G = 2 Olmicro, 4 Qwen3.5-2B). Per channel, over 16 held-out documents:
+
+| | Olmicro-810M | Qwen3.5-2B |
+|---|---:|---:|
+| query coordinate c across heads sharing the key: median token-wise \|corr\| (> .8 / < .3) | .71 (29% / 7%) | .71 (30% / 1%) |
+| top head's share of the channel's work: median (uniform) | .58 (.50) | .34 (.25) |
+| channels one head dominates (share > .8) | 5% | 0% |
+| corr(key kurtosis, mean query kurtosis) over channels | +.59 | +.52 |
+| channels with key kurtosis ≥ 1 but every query head's < 1 | 30% | 37% |
+
+A key channel is one object read by G related but different query channels, and the work splits across them; which
+channels are identifiable differs by side. In the blind ratings (primary head only), the two sides of a unit mostly
+read alike: one rater pair's key score against the other pair's query score correlates .72–.78 for ICA, .65–.70 for TGA
+and .38–.43 for rotated units, against .90–.94 for one side across the pairs; 1–5% of units read clean on one side and
+junk on the other.
+
 ## By eye
 
 - In almost every channel, ICA and TGA alike, the largest single query events go to the document's first token: that
@@ -112,6 +131,7 @@ python analysis/channel_census/stab_n.py olmicro-810m-base 4:6 9:1 14:3
 python analysis/channel_census/legibility.py . data/census/blind_rows.json
 python analysis/channel_census/analyze.py && python analysis/channel_census/join.py
 python analysis/channel_census/contexts.py olmicro-810m-base ica 4:6:62
+python analysis/channel_census/query_side.py qwen3.5-2b
 ```
 
 The census takes 40–90 s a model on Apple-silicon MPS; each refit pair in `stab_n.py` takes about a minute on CPU.
