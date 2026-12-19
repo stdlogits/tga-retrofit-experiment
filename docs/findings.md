@@ -533,6 +533,7 @@ reference; `Qwen3.5-2B 2k`: `0.0107` pinned / `0.0108` frozen vs. `0.0107` refer
 | §2 pre-norm SiLU (`NorMuonH`) | Qwen3.5-2B (6 attn) | `s`, `b=+1.0` | yes (64/256) | 2.0M | .261 (+.245) | .032 (+.026) | 90% | .180 | 35–44 / 256 |
 | **§5 ratified DGA (`NorMuonH` `rsqrt`)** | **Qwen3.5-2B (6 attn)** | **`s`, `b=0.0`** | **yes (64/256)** | **32.8M** | .189 (+.176) | **.0077 (+.0042)** | **97.6%** | **.0567** | 43–57 / 256 |
 | §7 canonical TGA (`--q-gate`, `2k`) | Qwen3.5-2B (6 attn) | `S`, `b=0.0` | yes (64/256) | 16.4M | .248 (+.236) | .0107 (+.0076) | 96.8% | .0767 | 45–51 / 256 |
+| §9 canonical TGA (`2k`) | Olmo-Hybrid-7B (8 attn, 30 MHA) | `S`, `b=0.0` | no (native NoPE) | 16.4M | .094 (+.086) | **.0053 (+.0035)** | **96.0%** | **.0405** | 5.9–15.5 / 128 |
 | §3–4 DGA (`NorMuonH` `rsqrt`, 32k) | Olmicro-810M (3 attn) | `s`, `b=+1.0` | no (native NoPE) | 262.1M | .112 (+.110) | .0066 (+.0052) | 95.3% | .0971 | 21–25 / 128 |
 | **§4 ratified DGA (`NorMuonH` `rsqrt`)** | **Olmicro-810M (3 attn)** | **`s`, `b=0.0`** | **no (native NoPE)** | **32.8M** | .095 (+.089) | **.0027 (+.0027)** | **97.0%** | **.0424** | 20–26 / 128 |
 | §6 canonical TGA (`--q-gate`, `4k`) | Olmicro-810M (3 attn) | `S`, `b=0.0` | no (native NoPE) | 32.8M | .087 (+.084) | .0043 (+.0037) | 95.6% | .0601 | 23–25 / 128 |
@@ -570,14 +571,105 @@ reference; `Qwen3.5-2B 2k`: `0.0107` pinned / `0.0108` frozen vs. `0.0107` refer
 - **ReLU / ReLU² vs. SiLU on queries (and/or keys):** every remaining escape we observed (high-`b` keys in DGA and the
   `2–5%` negative-lobe query escapes in canonical TGA) exploits SiLU's `(-0.278, 0)` trough; testing a strictly
   non-negative gate (`ReLU` or `ReLU²`) would close that trough by construction.
-- **Blind legibility rating (`neuron-lens` §34 protocol):** blind-rate retrofitted DGA (`s`) and canonical TGA (`S`)
-  units against `native`-started retrofits and unretrofitted ICA/rotated controls, and run a full query-neuron
-  lens-coverage census over `reads.parquet`.
+- **Blind legibility rating (`neuron-lens` §34 protocol):** done for canonical TGA vs. unretrofitted Stage 1 ICA and
+  random rotations (§9 below); DGA (`s`), `native`-started retrofits, negative-pole ICA, and a full `reads.parquet`
+  lens-coverage census remain open.
 - **Full-RoPE dense transformers:** test `Qwen/Qwen3-1.7B`/`8B`, `OLMo 3`, or `Gemma 4` where every layer is softmax
   attention with full RoPE (`RD = head_dim`), measuring how far RoPE→NoPE + pre-norm SiLU scales when there are no
   DeltaNet layers carrying recency.
 - **Comparison with from-scratch condition `s` and `S`:** measure pre-SiLU channel means, pass rates, work PR, `q_gain`
   distributions, and ICA-vs-native alignment in `pretrain-experiment` checkpoints.
+
+---
+
+## 9. Blind legibility check: Canonical TGA vs. unretrofitted Stage 1 ICA vs. random rotation
+
+*Directly testing whether TGA distillation adds per-unit legibility beyond viewing the **unmodified** teacher model in
+its Stage 1 FastICA basis — including on a natively NoPE, high-head-count MHA hybrid (`allenai/Olmo-Hybrid-7B`) whose
+unmodified keys are much more Gaussian (`tga_retrofit/blind.py`, `data/summary/blind_legibility.{md,json}`).*
+
+### Setup
+
+- **Models & checkpoints:**
+  - `allenai/olmicro-810m-base` (`tga_unpinq_posqg_s4000_ref2k`, 3 NoPE softmax layers `L4, L9, L14`, 8 KV heads,
+    10 units/condition/layer = 90 cards).
+  - `Qwen/Qwen3.5-2B` (`tga_canon_ica_s2k`, 6 partial-RoPE→NoPE softmax layers `L3, L7, L11, L15, L19, L23`, 2 KV
+    heads, 5 units/condition/layer = 90 cards).
+  - `allenai/Olmo-Hybrid-7B` (`tga_s2000`, 8 NoPE softmax layers `L3, L7, L11, L15, L19, L23, L27, L31`, 30 MHA heads
+    per layer = 240 KV heads, 4 units/condition/layer = 96 cards; `data/summary/ica_olmo-hybrid-7b.md`,
+    `data/summary/distill_olmo-hybrid-7b_tga_s2000.md`). Fitting all 240 heads required chunking CUDA FastICA one layer
+    at a time (`tga_retrofit/ica.py`, 173.6s total). Distillation (`2k × B = 16`, 4 VRAM-resident 2-layer groups,
+    860.9s) reached the lowest KL of all three models: init e2e KL `0.0940` (`+0.0864` Δloss) → frozen **`0.0053`
+    (`+0.0035` Δloss, 96% gap closed)**, mean layer KL `1.0088 → 0.0405` (`L3 0.0169`, `L7 0.0333`, `L11 0.0443`,
+    `L15 0.0582`, `L19 0.0567`, `L23 0.0399`, `L27 0.0361`, `L31 0.0384`), `‖ΔWq‖/‖Wq‖ = 0.722`, `‖ΔWk‖/‖Wk‖ = 0.856`.
+    Because Olmo-Hybrid-7B's 240 MHA heads carry ~32% covariance nullspace (`live_frac = 0.60–0.79` by layer, including
+    low-rank heads of rank `1–23`), `tga` and `ica` cards on Olmo-Hybrid-7B were sampled uniformly from live-subspace
+    channels only (`--live-only`, `c < rank`).
+  - **276 cards total** (`92 tga`, `92 ica`, `92 rotated`).
+- **Three conditions on 192 completely unseen 512-token DCLM docs (`act-dclm.jsonl`, line ≥ 15,000):**
+  - `tga`: frozen canonical TGA in the retrofitted model's own forward pass.
+  - `ica`: unretrofitted Stage 1 `logcosh` FastICA basis `(W, Winv, mu, tau, s)` on the unmodified teacher's exact
+    forward pass (original RoPE/NoPE and teacher attention `A_T`, zero distillation, `0.0000` KL).
+  - `rotated`: seeded Haar-random orthogonal basis in post-norm key space, skew-oriented on the exact same 64
+    calibration fit docs as ICA, on the unmodified teacher's exact forward pass.
+- **Identical card format:** key tuning curve (96 even docs), S / S_z / R lens reads, top 6 key firings (1/doc,
+  relative to peak); primary query head (`best_h`, carrying `57–63%` of unit work on Olmicro `G = 2`, `37–42%` on
+  Qwen3.5-2B `G = 4`, and `100%` on Olmo-Hybrid-7B MHA `G = 1`) query tuning curve, S / S_z / R lens reads, and top 6
+  positive-query attention events with the single attended key carrying the largest exact share of the channel's logit
+  work. Shuffled into per-model batches of ≤15 cards with random 5-char IDs and zero condition metadata.
+- **Four blind raters across two lineages** (276/276 cards each, pairwise Spearman on `overall`: `0.75–0.90`,
+  cross-lineage `0.75–0.81`): `gemini-neon`, `gemini-flash`, `codex-terra`, `codex-luna`.
+
+### Results (pooled across all 4 raters)
+
+| scope | TGA k / q / ov | ICA k / q / ov | Rot k / q / ov | clean (≥3/4 ≥4) TGA / ICA / Rot | AUC TGA>Rot | AUC ICA>Rot | AUC TGA>ICA |
+|---|---|---|---|---|---:|---:|---:|
+| **Olmicro-810M** (90 cards) | 3.19 / 3.24 / 3.02 | **3.16 / 3.39 / 3.21** | 2.18 / 2.28 / 2.08 | 33% / **43%** / 7% | 0.75 `[.62,.87]` | **0.84** `[.73,.93]` | 0.46 `[.31,.60]` |
+| **Qwen3.5-2B** (90 cards) | 3.12 / 3.41 / 3.18 | **3.51 / 3.40 / 3.37** | 2.49 / 2.83 / 2.52 | 47% / **53%** / 20% | 0.65 `[.50,.79]` | **0.65** `[.50,.79]` | 0.45 `[.31,.59]` |
+| **Olmo-Hybrid-7B** (96 cards) | 2.44 / 3.15 / 2.66 | **3.15 / 3.16 / 3.01** | 2.45 / 2.71 / 2.43 | 19% / **41%** / 16% | 0.56 `[.43,.70]` | **0.63** `[.49,.76]` | 0.43 `[.29,.58]` |
+| **Pooled** (276 cards) | 2.90 / 3.26 / 2.95 | **3.27 / 3.31 / 3.19** | 2.38 / 2.61 / 2.34 | 33% / **46%** / 14% | 0.65 `[.57,.73]` | **0.70** `[.62,.77]` | 0.45 `[.36,.53]` |
+
+Every single rater independently ranked `ICA > TGA > rotated` on **every** model (`AUC TGA>ICA` per rater across all
+276 cards: `codex-luna 0.45`, `codex-terra 0.46`, `gemini-flash 0.47`, `gemini-neon 0.42`; by side pooled: keys `0.42`,
+queries `0.49`, and on Olmo-Hybrid-7B specifically: **keys `0.35`**, **queries `0.50`**).
+
+Pooled overall rating by layer (`TGA / ICA / rotated`):
+- **Olmicro-810M:** L4 `3.67 / 3.30 / 2.50`, L9 `2.65 / 3.35 / 1.82`, L14 `2.75 / 2.98 / 1.90`.
+- **Qwen3.5-2B:** L3 `4.40 / 4.55 / 1.85`, L7 `3.20 / 2.85 / 2.85`, L11 `2.60 / 2.55 / 2.35`, L15 `2.25 / 2.55 / 3.20`,
+  L19 `2.65 / 2.85 / 2.65`, L23 `4.00 / 4.85 / 2.20`.
+- **Olmo-Hybrid-7B:** L3 `2.50 / 4.19 / 2.75`, L7 `4.38 / 2.50 / 2.94`, L11 `2.88 / 3.62 / 1.56`,
+  L15 `1.88 / 1.88 / 1.44`, L19 `2.12 / 2.62 / 2.19`, L23 `2.94 / 3.06 / 2.94`, L27 `2.38 / 2.81 / 2.50`,
+  L31 `2.25 / 3.38 / 3.12`.
+
+### Key takeaways and limits
+
+1. **Unretrofitted Stage 1 ICA accounts for 100% of the blind legibility gain over random rotations across all three
+   families — and consistently outperforms distilled TGA** (`46%` vs. `33%` clean units at ≥3/4 raters ≥4, against
+   `14%` rotated; pooled `AUC ICA>Rot = 0.70` vs. `TGA>Rot = 0.65`, `AUC TGA>ICA = 0.45`).
+2. **Retrofitting a more-Gaussian MHA model (`Olmo-Hybrid-7B`) does *not* rescue legibility — it produces the sharpest
+   legibility drop of the three:** despite closing 96% of the KL gap to `0.0053` e2e KL (`+0.0035` Δloss), TGA cuts
+   clean units in half relative to unretrofitted ICA (`41% → 19%`, barely above random rotation's `16%`). The entire
+   loss is on the **key side** (`keys AUC TGA>ICA = 0.35`, mean key rating `3.15 → 2.44`, matching `rotated` `2.45`),
+   while queries tie (`3.15` vs. `3.16`, `AUC = 0.50`). By eye, late TGA units on Olmo-Hybrid-7B often keep legible
+   query-side behavior (`L23 kv7 c63` induction `q = 4.00`, `L27 kv4 c71` sentence-end→subject `q = 4.25`,
+   `L31 kv27 c86` proper-name self-attention `q = 4.50`) while their static keys go noisy (`k = 1.25–2.00`), whereas
+   unretrofitted ICA isolates crisp 5.00/5 units across depth (`L3 kv24 c21` heading→paragraph breaks, `L3 kv15 c56`
+   `was/were`, `L11 kv21 c116` `U+00A0` non-breaking space, `L19 kv8 c120` geographic location-list continuation).
+3. **Middle layers resist both ICA and TGA** across both larger models (`Qwen3.5-2B` L11–L19 `2.25–2.85`,
+   `Olmo-Hybrid-7B` L15–L19 `1.88–2.62`), tracking Stage 1's near-Gaussian mid-depth key kurtosis. On Olmo-Hybrid-7B,
+   specialized/low-rank MHA heads also raise the random-rotation baseline (`16%` clean, e.g. `L31 kv10` `'the'` `4.50`,
+   `L31 kv18` conjunctions `4.00`), because any direction inside a single-purpose head inherits the head's selectivity.
+4. **What TGA buys instead of per-unit legibility is key sparsity and one-sidedness:** on the same 192 docs, TGA halves
+   `key_PR` (`33.1 → 17.2` Olmicro; `49.1 → 29.7` Qwen3.5-2B; `21.5–29.7 → 14.8–17.6` Olmo-Hybrid-7B) and puts `>92%`
+   of key energy and `~99%` of query energy on one side. On Olmo-Hybrid-7B's late layers (`L23–L31`), however,
+   unretrofitted ICA *already* achieves lower `work_PR` (`4.0–5.6` vs. TGA's `6.0–7.3`) because of the unmodified
+   heads' low-rank structure. Unretrofitted ICA remains genuinely two-sided (`55–57%` of `‖k‖²` positive on Olmicro and
+   Qwen3.5-2B), and this blind test rated only the positive-skew pole.
+5. **Implication for cataloging:** if the goal is *reading* an unmodified pretrained model's softmax QK (especially
+   natively-NoPE models where `q_ica · k_ica = q_T · (k_T - μ)` is exact), unretrofitted Stage 1 ICA (`14–174s` per
+   model, `0.0000` KL, two poles) is strictly cleaner, faster, and faithful to the unmodified weights than retrofitting
+   TGA — while TGA's value is when you want a sparse, one-sided, NoPE *architecture* (or exact per-channel gating).
+
 
 
 

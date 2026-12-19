@@ -299,11 +299,9 @@ def fit_model_ica(
     results: dict[tuple[int, int], dict] = {}
 
     if device.type == "cuda":
-        # Fast CUDA path: keep calibration keys & PCA on GPU, batch all heads by live rank!
-        pcas_even: dict[tuple[int, int], dict] = {}
-        pcas_odd: dict[tuple[int, int], dict] = {}
-        keys_odd_cpu: dict[tuple[int, int], Tensor] = {}
-
+        # Fast CUDA path: run one layer at a time so 240+ MHA heads stay well under 24 GB VRAM,
+        # batching all (even, odd) heads of each layer by live rank (chunked at 64 heads).
+        _MAX_BATCH_HEADS = 64
         with torch.inference_mode():
             for l in cache.att_layers:
                 sp = cache.specs[l]
@@ -314,62 +312,71 @@ def fit_model_ica(
                 _, ko = ta.qk(xo)
                 ke = ke[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim)
                 ko = ko[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim)
+                del ta, xe, xo
+
+                pcas_even: dict[int, dict] = {}
+                pcas_odd: dict[int, dict] = {}
+                keys_odd_cpu: dict[int, Tensor] = {}
                 for g in range(sp.kv_heads):
-                    pcas_even[(l, g)] = _pca_whiten(ke[:, g], rank_tol, device)
-                    pcas_odd[(l, g)] = _pca_whiten(ko[:, g], rank_tol, device)
-                    keys_odd_cpu[(l, g)] = ko[:, g].cpu()
+                    pcas_even[g] = _pca_whiten(ke[:, g], rank_tol, device)
+                    pcas_odd[g] = _pca_whiten(ko[:, g], rank_tol, device)
+                    keys_odd_cpu[g] = ko[:, g].cpu()
+                del ke, ko
 
-        log(f"  extracted & whitened {len(tasks)} KV heads in {time.time() - t0:.2f}s")
+                groups: dict[tuple[int, int], list[tuple[str, int, int, Tensor]]] = defaultdict(list)
+                for g in range(sp.kv_heads):
+                    ze = pcas_even[g]["Z"]
+                    zo = pcas_odd[g]["Z"]
+                    groups[(ze.shape[0], ze.shape[1])].append(("e", g, 0, ze))
+                    groups[(zo.shape[0], zo.shape[1])].append(("o", g, 1, zo))
 
-        # Group all (even, odd) FastICA solves by (N, rank) and run batched 3D FastICA
-        groups: dict[tuple[int, int], list[tuple[str, tuple[int, int], int, Tensor]]] = defaultdict(list)
-        for key in tasks:
-            ze = pcas_even[key]["Z"]
-            zo = pcas_odd[key]["Z"]
-            groups[(ze.shape[0], ze.shape[1])].append(("e", key, 0, ze))
-            groups[(zo.shape[0], zo.shape[1])].append(("o", key, 1, zo))
+                fits_e: dict[int, dict] = {}
+                fits_o: dict[int, dict] = {}
+                for (_n, _r), items in groups.items():
+                    for c0 in range(0, len(items), _MAX_BATCH_HEADS):
+                        chunk = items[c0 : c0 + _MAX_BATCH_HEADS]
+                        z_batch = torch.stack([it[3] for it in chunk], dim=0)
+                        seeds = [it[2] for it in chunk]
+                        R_batch, iters_list = fastica_whitened_batch(z_batch, seeds, max_iter=max_iter, tol=tol)
+                        for idx, (split, g, _seed, _z) in enumerate(chunk):
+                            pca = pcas_even[g] if split == "e" else pcas_odd[g]
+                            fit = _finalize_basis(pca, R_batch[idx], iters_list[idx])
+                            if split == "e":
+                                fits_e[g] = fit
+                            else:
+                                fits_o[g] = fit
+                        del z_batch, R_batch
 
-        fits_e: dict[tuple[int, int], dict] = {}
-        fits_o: dict[tuple[int, int], dict] = {}
-        for (_n, _r), items in groups.items():
-            z_batch = torch.stack([it[3] for it in items], dim=0)
-            seeds = [it[2] for it in items]
-            R_batch, iters_list = fastica_whitened_batch(z_batch, seeds, max_iter=max_iter, tol=tol)
-            for idx, (split, key, _seed, _z) in enumerate(items):
-                pca = pcas_even[key] if split == "e" else pcas_odd[key]
-                fit = _finalize_basis(pca, R_batch[idx], iters_list[idx])
-                if split == "e":
-                    fits_e[key] = fit
-                else:
-                    fits_o[key] = fit
-
-        for key in tasks:
-            fit_e, fit_o = fits_e[key], fits_o[key]
-            Ko = keys_odd_cpu[key]
-            Ko_c = Ko.double() - fit_e["mu"]
-            y_ica = Ko_c @ fit_e["W"].T
-            r = int(fit_e["rank"])
-            ku_nat, sk_nat = moments(Ko_c)
-            ku_ica, sk_ica = moments(y_ica[:, :r])
-            shalf = best_cos(fit_e["Winv"][:, :r], fit_o["Winv"][:, : int(fit_o["rank"])]).median().item()
-            null_cos = _whitened_random_null(pcas_even[key], pcas_odd[key])
-            stats = {
-                "rank": r,
-                "n_iter": int(fit_e["n_iter"]),
-                "kurt_nat": ku_nat.median().item(),
-                "kurt_ica": ku_ica.median().item(),
-                "kurt_gt3": int((ku_ica > 3.0).sum().item()),
-                "skew_nat": sk_nat.abs().median().item(),
-                "skew_ica": sk_ica.abs().median().item(),
-                "split_half": shalf,
-                "split_null": null_cos,
-            }
-            results[key] = {"fit": fit_e, "stats": stats}
-            log(
-                f"  L{key[0]} kv{key[1]}: rank={stats['rank']} kurt {stats['kurt_nat']:.2f}->{stats['kurt_ica']:.2f} "
-                f"|skew| {stats['skew_nat']:.2f}->{stats['skew_ica']:.2f} "
-                f"split-half {stats['split_half']:.2f} ({stats['split_null']:.2f}) iters={stats['n_iter']}"
-            )
+                for g in range(sp.kv_heads):
+                    key = (l, g)
+                    fit_e, fit_o = fits_e[g], fits_o[g]
+                    Ko = keys_odd_cpu[g]
+                    Ko_c = Ko.double() - fit_e["mu"]
+                    y_ica = Ko_c @ fit_e["W"].T
+                    r = int(fit_e["rank"])
+                    ku_nat, sk_nat = moments(Ko_c)
+                    ku_ica, sk_ica = moments(y_ica[:, :r])
+                    shalf = best_cos(fit_e["Winv"][:, :r], fit_o["Winv"][:, : int(fit_o["rank"])]).median().item()
+                    null_cos = _whitened_random_null(pcas_even[g], pcas_odd[g])
+                    stats = {
+                        "rank": r,
+                        "n_iter": int(fit_e["n_iter"]),
+                        "kurt_nat": ku_nat.median().item(),
+                        "kurt_ica": ku_ica.median().item(),
+                        "kurt_gt3": int((ku_ica > 3.0).sum().item()),
+                        "skew_nat": sk_nat.abs().median().item(),
+                        "skew_ica": sk_ica.abs().median().item(),
+                        "split_half": shalf,
+                        "split_null": null_cos,
+                    }
+                    results[key] = {"fit": fit_e, "stats": stats}
+                    log(
+                        f"  L{l} kv{g}: rank={stats['rank']} kurt {stats['kurt_nat']:.2f}->{stats['kurt_ica']:.2f} "
+                        f"|skew| {stats['skew_nat']:.2f}->{stats['skew_ica']:.2f} "
+                        f"split-half {stats['split_half']:.2f} ({stats['split_null']:.2f}) iters={stats['n_iter']}"
+                    )
+                del pcas_even, pcas_odd, keys_odd_cpu, groups, fits_e, fits_o
+                torch.cuda.empty_cache()
     else:
         # CPU / MPS path
         keys_even: dict[tuple[int, int], Tensor] = {}
