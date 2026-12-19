@@ -564,7 +564,8 @@ reference; `Qwen3.5-2B 2k`: `0.0107` pinned / `0.0108` frozen vs. `0.0107` refer
    `head_dim = 256` partial-RoPE Qwen3.5-2B.
 6. **Live ICA concept units survive deep adaptation and nullspace dims absorb sink/positional roles:** featured units
    retain strong cosine to their ICA start and read cleanly through both S- and R-lenses, while rank-deficient nullspace
-   channels are recruited for document-start sinks in both Qwen3.5-2B and Olmicro-810M.
+   channels are recruited for document-start sinks in both Qwen3.5-2B and Olmicro-810M (featured cards; over all channels,
+   §10 finds the null-started ones carrying ordinary work with ordinary sink shares).
 
 ### Open questions (for when the thread is picked up)
 
@@ -670,6 +671,28 @@ Pooled overall rating by layer (`TGA / ICA / rotated`):
    model, `0.0000` KL, two poles) is strictly cleaner, faster, and faithful to the unmodified weights than retrofitting
    TGA — while TGA's value is when you want a sparse, one-sided, NoPE *architecture* (or exact per-channel gating).
 
+---
 
+## 10. Channel census: does ICA or TGA use every channel, and which are junk?
 
+*Every channel of the Stage 1 ICA and canonical TGA on Olmicro-810M and Qwen3.5-2B, against the native coordinates and a
+Haar rotation, measured through each channel's exact logit term (RoPE included); ICA's split-half stability per channel;
+the §9 ratings joined per unit (`analysis/channel_census/`, full tables in `data/summary/channel_census.md`).*
 
+1. **Nothing is dead.** ICA's only dead channels are the covariance null space (1–2% here, ~32% on Olmo-Hybrid-7B); TGA
+   turns nothing off (key pass .41–.59, query pass .36–.97, no `q_gain` below .2), and its null-started channels do
+   0.76–0.99× a channel's mean work.
+2. **The attention needs nearly every channel, in every basis.** 90% of the work takes ~104 of 128 (Olmicro) and
+   205–212 of 256 (Qwen3.5-2B) channels for ICA and TGA; dropping the bottom quarter by work costs .15–.20 nats of
+   attention KL, 2–3× the retrofit's own (.057, .067), and no temperature recovers it. The per-query work PR (23–25,
+   45–51) says each decision uses a fifth of the channels; different decisions use different ones. ICA concentrates
+   work no better than a rotation; the native coordinates concentrate it most.
+3. **ICA's junk is its near-Gaussian half.** 54% (Olmicro) and 36% (Qwen3.5-2B) of live ICA channels have kurtosis
+   below 1; stability tracks kurtosis (r = .81, .85), 53–61% of channels replicate below .5 where two rotations sit,
+   and those channels carry 36–46% of the work. Rated ICA channels with kurtosis ≥ 1 read clean 73–93% (junk 7%), below
+   1 like rotated units (junk 53%, clean 13%). Fitting on 240–256 documents instead of 64 makes Olmicro L4/L9 and
+   Qwen3.5-2B L23 mostly identifiable (61–66% ≥ .7); Olmicro L14 and Qwen3.5-2B L11 stay half unidentifiable.
+4. **TGA inherits its start.** SiLU makes 97% of its channels non-Gaussian, so kurtosis stops marking junk; its rated
+   units read clean 32% from unstable ICA starts, 47–80% from stable ones, and its junk sits in its low-work channels.
+5. **By eye:** almost every channel's largest query events go to the document's first token (an outlier key in every
+   coordinate), a small share of most channels' work; cards need position 0 out of their events.
