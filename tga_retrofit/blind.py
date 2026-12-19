@@ -47,7 +47,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from neuron_lens import anatomy, arch, catalog, metric, neurons
+from neuron_lens import anatomy, arch, catalog, metric, mlp_neurons
 from neuron_lens.corpus import DOC_CHARS
 from neuron_lens.paths import CORPUS_DIR
 from neuron_lens.readout import layer_reads, s_tops
@@ -521,7 +521,7 @@ def generate_cards(args) -> None:
     r_fit, s_fit = arch.fits(model_id)
     J_out = arch.lens(model_id, "R_out", r_fit)
     K_out = arch.lens(model_id, "S_out", s_fit)
-    cap = neurons.softcap(model_id)
+    cap = mlp_neurons.softcap(model_id)
     centre = arch.centred(model_id)
     layout = arch.layout(model_id)
 

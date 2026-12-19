@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
-from neuron_lens import anatomy, arch, catalog, metric, neurons
+from neuron_lens import anatomy, arch, catalog, metric, mlp_neurons
 from neuron_lens.readout import layer_reads, s_tops
 from neuron_lens.weights import tensors as load_named_tensors
 from torch import Tensor
@@ -262,7 +262,7 @@ def read_units_through_lenses(
     r_fit, s_fit = arch.fits(model_id)
     J_out = arch.lens(model_id, "R_out", r_fit)
     K_out = arch.lens(model_id, "S_out", s_fit)
-    cap = neurons.softcap(model_id)
+    cap = mlp_neurons.softcap(model_id)
     centre = arch.centred(model_id)
     layout = arch.layout(model_id)
 
