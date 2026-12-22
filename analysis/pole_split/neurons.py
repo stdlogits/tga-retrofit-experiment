@@ -11,6 +11,12 @@ Per run and layer, on held-out documents:
 - work: a query neuron's ``Σ_i |ẑq_ia · (g ⊙ d_a) · (Σ_j A_ij k_j − mean_{j≤i} k_j)|``, a key neuron's likewise, and
   each query–key pair's net work ``|Σ_i ẑq_ia · ⟨g ⊙ d_a, d_b⟩ · (Σ_j A_ij ẑk_jb − mean_{j≤i} ẑk_jb)|`` (the census's
   work, §10, split by neuron and by pair);
+- shared directions: a neuron's siblings are the neurons of its head writing within ``cos > SIB`` of its direction; a
+  signed axis's writers are the neurons writing within ``cos > SIB`` of ``±e_c``, and the axis fires where any writer
+  does (under the fixed decoder each axis has one writer, its pole), so a dense axis can be one dense neuron or several
+  sparse ones tiling it;
+- the constant part: each head's mean pre-norm write ``m`` over tokens past ``skip``, its share ``‖m‖² / mean ‖D z‖²``,
+  and the neurons writing within ``cos > SIB`` of it, with the rate at which any of them fires;
 - cards for the pairs with the most work: the query neuron's and the key neuron's top contexts.
 
 Usage::
@@ -38,6 +44,7 @@ from tga_retrofit.paths import SUMMARY, cache_dir, model_stem  # noqa: E402
 from tga_retrofit.tga import TGALayer  # noqa: E402
 
 LIVE = 1e-3
+SIB = 0.5
 
 
 def side_parts(layer: TGALayer, x: torch.Tensor) -> dict:
@@ -72,6 +79,11 @@ def measure(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: 
     nwork = {"q": torch.zeros(H, N, device=device, dtype=dt), "k": torch.zeros(KV, N, device=device, dtype=dt)}
     pair = torch.zeros(H, N, N, device=device, dtype=dt)
     ntok = {s: 0 for s in "qk"}
+    writers = {}
+    for s, D in zip("qk", layer.decoders()):
+        Dn = D / D.norm(dim=1, keepdim=True).clamp_min(1e-12)  # [heads, HD, N]
+        writers[s] = torch.cat([Dn > SIB, -Dn > SIB], dim=1).float()  # [heads, 2HD signed axes, N]
+    axis_fire = {s: torch.zeros(H if s == "q" else KV, N, device=device, dtype=dt) for s in "qk"}
     n = 0
     for b0 in range(0, len(idx), bs):
         x = cache.load_x(l, idx[b0 : b0 + bs], device=device).float()
@@ -81,6 +93,7 @@ def measure(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: 
         for s in "qk":
             z = P["z" + s][:, sl]  # [B, T', heads, N]
             fire[s] += (z > 0).sum(dim=(0, 1)).to(dt)
+            axis_fire[s] += (torch.einsum("bthn,hjn->bthj", (z > 0).float(), writers[s]) > 0).sum(dim=(0, 1)).to(dt)
             z0 = P["z" + s][:, 0]  # [B, heads, N]
             first[s] += (z0 > 0).sum(0).to(dt)
             first_act[s] += z0.sum(0).to(dt)
@@ -118,6 +131,8 @@ def measure(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: 
         n += B
     out = {
         "rate": {s: (fire[s] / (ntok[s] / fire[s].shape[0])).cpu() for s in "qk"},
+        "axis_rate": {s: (axis_fire[s] / (ntok[s] / fire[s].shape[0])).cpu() for s in "qk"},
+        "writers": {s: v.cpu() for s, v in writers.items()},
         "first": {s: (first[s] / n).cpu() for s in "qk"},
         "first_act": {s: (first_act[s] / first[s].clamp_min(1)).cpu() for s in "qk"},
         "active": {s: active[s] / ntok[s] for s in "qk"},
@@ -126,6 +141,48 @@ def measure(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: 
         "nwork": {s: v.cpu() for s, v in nwork.items()},
         "pair": pair.abs().cpu(),
     }
+    return out
+
+
+@torch.no_grad()
+def constant_part(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: int, device, bs: int = 4) -> dict:
+    """Each head's mean pre-norm write per side, its share of the write's mean square, and the neurons writing it."""
+    dq, dk = layer.decoders()
+    D = {"q": dq, "k": dk}
+    acc = {s: 0.0 for s in "qk"}
+    sq = {s: 0.0 for s in "qk"}
+    zs = {s: [] for s in "qk"}
+    n = 0
+    for b0 in range(0, len(idx), bs):
+        x = cache.load_x(l, idx[b0 : b0 + bs], device=device).float()
+        zq, zk = layer.neurons(layer.poles(x))
+        for s, z in (("q", zq), ("k", zk)):
+            z = z[:, skip:]
+            w = torch.einsum("bthn,hdn->bthd", z, D[s])  # [B, T', heads, HD]
+            acc[s] = acc[s] + w.sum(dim=(0, 1)).double()
+            sq[s] = sq[s] + w.pow(2).sum(-1).sum(dim=(0, 1)).double()
+            zs[s].append(z > 0)
+            if s == "q":
+                n += z.shape[0] * z.shape[1]
+    out = {}
+    for s in "qk":
+        mean = acc[s] / n  # [heads, HD]
+        share = mean.pow(2).sum(-1) / (sq[s] / n)  # [heads]
+        Dn = D[s] / D[s].norm(dim=1, keepdim=True).clamp_min(1e-12)
+        mn = (mean / mean.norm(dim=-1, keepdim=True).clamp_min(1e-12)).float()
+        cos = torch.einsum("hdn,hd->hn", Dn, mn)  # [heads, N]
+        writers = cos > SIB
+        fired = torch.cat(zs[s])  # [docs, T', heads, N]
+        rates = fired.float().mean(dim=(0, 1))
+        live_writers = writers & (rates > LIVE)
+        union = (fired & live_writers).any(-1).float().mean(dim=(0, 1))  # [heads]
+        busiest = torch.where(live_writers, rates, torch.zeros_like(rates)).amax(-1)
+        out[s] = {
+            "share": share.float(),
+            "writers": live_writers.sum(-1).float(),
+            "union": union,
+            "busiest": busiest,
+        }
     return out
 
 
@@ -202,6 +259,7 @@ def main() -> None:
         for l, layer in layers.items():
             res[name]["m"][l] = measure(layer, cache, l, idx, skip, device)
             res[name]["d"][l] = decoder_stats(layer)
+            res[name].setdefault("c", {})[l] = constant_part(layer, cache, l, idx[:16], skip, device)
             m = res[name]["m"][l]
             print(f"{name} L{l}: active q {m['active']['q']:.1f} k {m['active']['k']:.1f}; carry90 q {m['carry90']['q']:.1f}")
 
@@ -296,6 +354,67 @@ def main() -> None:
                     f"| `{name}` | L{l} | {s} | {qs[0]:.3f} | {qs[1]:.3f} | {qs[2]:.3f} | {float(r.max()):.3f} | "
                     + " | ".join(f"{o:.2f}" for o in over)
                     + f" | {sparse_work:.2f} |"
+                )
+
+    lines += [
+        "",
+        "## Shared directions",
+        "",
+        f"Siblings write within cos {SIB:g} of a neuron's direction in its head; a signed axis's writers write within cos "
+        f"{SIB:g} of `±e_c`, and the axis fires where any of them does. Per side: the share of live neurons with a live "
+        "sibling; dense axes per head (firing on more than half of tokens); and, over dense axes, the median count of live "
+        "writers, the median of the busiest writer's rate, and the median of the axis's rate over the sum of its writers' "
+        "rates (1 when the writers never fire together).",
+        "",
+        "| run | layer | side | live with a sibling | dense axes per head | writers per dense axis | busiest writer's rate | axis rate / summed rates |",
+        "|---|---|---|---:|---:|---:|---:|---:|",
+    ]
+    for name in args.runs:
+        layer_set = res[name]["layers"]
+        for l in L:
+            m = res[name]["m"][l]
+            for s, D in zip("qk", layer_set[l].decoders()):
+                D = D.detach().cpu()
+                Dn = D / D.norm(dim=1, keepdim=True).clamp_min(1e-12)
+                r = m["rate"][s].double()
+                live = r > LIVE
+                sib = (Dn.transpose(1, 2) @ Dn > SIB) & live[:, None, :] & ~torch.eye(N, dtype=torch.bool)
+                has_sib = float((sib.any(-1) & live).double().sum() / live.double().sum().clamp_min(1))
+                ar = m["axis_rate"][s].double()
+                w = m["writers"][s].bool() & live[:, None, :]  # [heads, 2HD, N]
+                dense = ar > 0.5
+                n_w = w.double().sum(-1)[dense]
+                busiest = torch.where(w, r[:, None, :], torch.zeros_like(r[:, None, :])).amax(-1)[dense]
+                summed = torch.where(w, r[:, None, :], torch.zeros_like(r[:, None, :])).sum(-1)[dense]
+                ratio = (ar[dense] / summed.clamp_min(1e-12)) if dense.any() else torch.zeros(0)
+                med = lambda t: f"{float(t.median()):.2f}" if t.numel() else "—"  # noqa: E731
+                summary[name][str(l)][s].update(
+                    {"has_sibling": has_sib, "dense_axes": float(dense.double().sum(-1).mean())}
+                )
+                lines.append(
+                    f"| `{name}` | L{l} | {s} | {has_sib:.2f} | {float(dense.double().sum(-1).mean()):.1f} | "
+                    f"{med(n_w)} | {med(busiest)} | {med(ratio)} |"
+                )
+
+    lines += [
+        "",
+        "## The constant part",
+        "",
+        "Each head's mean pre-norm write over tokens past `skip` (16 documents): its share of the write's mean square, the "
+        f"live neurons writing within cos {SIB:g} of it, the rate at which any of them fires, and the busiest one's rate. "
+        "Medians over heads.",
+        "",
+        "| run | layer | side | constant share | its writers | any writer fires | busiest writer |",
+        "|---|---|---|---:|---:|---:|---:|",
+    ]
+    for name in args.runs:
+        for l in L:
+            for s in "qk":
+                c = res[name]["c"][l][s]
+                row = {k: float(v.median()) for k, v in c.items()}
+                summary[name][str(l)][s].update({f"const_{k}": v for k, v in row.items()})
+                lines.append(
+                    f"| `{name}` | L{l} | {s} | {row['share']:.2f} | {row['writers']:.0f} | {row['union']:.2f} | {row['busiest']:.2f} |"
                 )
 
     lines += [
