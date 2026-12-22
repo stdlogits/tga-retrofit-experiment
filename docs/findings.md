@@ -740,3 +740,52 @@ restricted to that pairing. Pairing work, untying and cards come from 32 held-ou
 6. **Untying needs pressure the linear optimum lacks**, such as a dead zone per pole (a threshold) or a firing-rate
    penalty. Either would cost fidelity that the split's .0005 does not yet pay. Limits: one model with three
    attention layers, one seed, 4k steps, and no blind rating.
+
+---
+
+## 12. A firing-rate penalty on the pole split
+
+*§11's split with ReLU poles, a learned threshold per pole (zero at init, so each pole fires on `relu(u − θ)` and the start
+is still the linear split), and λ times the poles' soft firing rate added to the attention KL: the mean over poles, tokens
+and channels of `sigmoid(u / (τ · std u))`, `τ = .25`, with the std per channel over the batch, detached. λ ∈ {.03, .1, .3,
+1, 3}, otherwise §11's recipe. Rates, live pairs and cards come from the same 32 held-out documents; a pole is live if it
+fires on more than 0.1% of their tokens. Code on the `pole-split` branch (`--rate-lambda`, `analysis/pole_split/ --tag
+rate`); tables and cards in `data/summary/pole_split_olmicro-810m-base_rate.md`.*
+
+| λ | mean pole rate | layer KL | e2e KL (Δloss) | key channels with 2 / 1 / 0 live poles | mirror cos where both live (q; k) |
+|---|---:|---:|---:|---|---|
+| 0 (§11) | .50 | .0053 | .0005 (+.0005) | 1 / 0 / 0 | 1.00; 1.00 |
+| .03 | .49 | **.0028** | **.0004 (+.0003)** | .93–.98 / .02–.05 / ≤ .03 | 1.00; .99–1.00 |
+| .1 | .46 | .0041 | .0005 (+.0006) | .92–.96 / .03–.07 / ≤ .04 | 1.00; .99–1.00 |
+| .3 | .34 | .024 | .0020 (+.0019) | .75–.87 / .04–.08 / .06–.17 | .99; .98 |
+| 1 | .16 | .110 | .0087 (+.0094) | .40–.52 / .11–.21 / .26–.43 | .97; .93–.96 |
+| 3 | .07 | .244 | .0190 (+.0195) | .21–.25 / .23–.37 / .38–.55 | .90–.93; .80–.91 |
+| canonical TGA | one pole: k .41–.59, q .36–.97 (§10) | .060 | .0042 (+.0038) | — | — |
+
+1. **A light penalty buys fidelity, not sparsity.** At λ ≤ .1 the key thresholds move as a matched pair (`θ⁺ ≈ −θ⁻`,
+   .5–1 pinned std), so the two poles still tile the axis with no gap and each key coordinate gains an offset, which
+   pinning otherwise removes. The layer KL halves (.0028 against .0053) while rates hold at .46–.49.
+2. **Sparsity comes from dead zones and dead channels, not from new features.** From λ = .3 the thresholds open a gap
+   and whole channels drop out. Where both of a channel's poles live, they stay mirror images: mirror cos .93–.99 and
+   pre-activation correlation −.93 to −.99 up to λ = 1 (.80–.93 and −.86 to −.96 at λ = 3). Such a channel is still one
+   linear coordinate, with its middle cut out. The aggregate mirror cosine falls (keys to about 0 at λ = 3), but only
+   through dead rows: a dead ReLU pole's row gets no gradient from the KL and drifts.
+3. **The top channels become key features.** Every top-work channel at λ = .3 and 1 has one query pole firing on
+   99–100% of tokens and the other dead, so the channel's query scales a preference for a key feature rather than
+   matching content. Most of their key pairs have lopsided thresholds: one pole firing on 4–36% of tokens and the other
+   on most of the rest (two of the eighteen have one always-on key pole instead). The sparse key poles read cleanly by
+   eye:
+   - paragraph breaks (L14 kv7 c34 at λ = .3, whose query peaks on the token before a break: "Tiny⟪ House⟫⏎⏎", "More⟪
+     Options⟫⏎⏎");
+   - the first piece of a word split into several tokens ("smoldering⟪ ca⟫uld", "not-so⟪-re⟫cent", "natural⟪ cl⟫omid");
+   - clause-final content nouns ("taxes and⟪ insurance⟫.", "my⟪ laptop⟫.").
+
+   Query channels with one live pole are 3–4% of channels and carry 10–20% of the work at λ = .3, and 13–23% of the
+   work at λ = 1.
+4. **Against canonical TGA:** at λ = .3 a channel fires about as often as TGA's (both poles together .6–.73 of tokens),
+   at half TGA's e2e KL. At λ = 1 it fires half as often, at twice TGA's KL.
+5. **Firing rate is the wrong pressure for separating poles.** Under attention KL from a bilinear teacher, the cheapest
+   firing to cut is the near-zero middle of each coordinate, and next whole channels. Two-feature poles would need
+   pressure on what the poles read, not on how often they fire. Limits: one model, one seed per λ, 4k steps, a smooth
+   rate surrogate (an exact L0 with a straight-through gradient might differ), dead counts over 32 documents, and no
+   blind rating.
