@@ -749,8 +749,9 @@ restricted to that pairing. Pairing work, untying and cards come from 32 held-ou
 is still the linear split), and λ times the poles' soft firing rate added to the attention KL: the mean over poles, tokens
 and channels of `sigmoid(u / (τ · std u))`, `τ = .25`, with the std per channel over the batch, detached. λ ∈ {.03, .1, .3,
 1, 3}, otherwise §11's recipe. Rates, live pairs and cards come from the same 32 held-out documents; a pole is live if it
-fires on more than 0.1% of their tokens. Code on the `pole-split` branch (`--rate-lambda`, `analysis/pole_split/ --tag
-rate`); tables and cards in `data/summary/pole_split_olmicro-810m-base_rate.md`.*
+fires on more than 0.1% of their tokens. SiLU poles ran at λ ∈ {.3, 1, 3} (point 6). Code on the `pole-split` branch
+(`--rate-lambda`, `analysis/pole_split/ --tag rate`, `--tag silu_rate`); tables and cards in
+`data/summary/pole_split_olmicro-810m-base_rate.md` and `_silu_rate.md`.*
 
 | λ | mean pole rate | layer KL | e2e KL (Δloss) | key channels with 2 / 1 / 0 live poles | mirror cos where both live (q; k) |
 |---|---:|---:|---:|---|---|
@@ -786,6 +787,26 @@ rate`); tables and cards in `data/summary/pole_split_olmicro-810m-base_rate.md`.
    at half TGA's e2e KL. At λ = 1 it fires half as often, at twice TGA's KL.
 5. **Firing rate is the wrong pressure for separating poles.** Under attention KL from a bilinear teacher, the cheapest
    firing to cut is the near-zero middle of each coordinate, and next whole channels. Two-feature poles would need
-   pressure on what the poles read, not on how often they fire. Limits: one model, one seed per λ, 4k steps, a smooth
-   rate surrogate (an exact L0 with a straight-through gradient might differ), dead counts over 32 documents, and no
-   blind rating.
+   pressure on what the poles read, not on how often they fire.
+6. **SiLU poles dodge the penalty through the negative lobe.** The rate counts only `u > θ`, and below the threshold a
+   SiLU pole still outputs up to −.28, which the RMS norm rescales to full size. So the thresholds rise until nearly
+   every pre-activation sits below zero, and the attention runs on the lobe. Cutting the lobes (ReLU in SiLU's place,
+   nothing retrained) takes the layer KL past the untrained start (.67):
+
+   | λ (SiLU) | rate | layer KL | e2e KL (Δloss) | lobe share of each side's \|act\| | layer KL, lobes cut |
+   |---|---:|---:|---:|---:|---:|
+   | 0 (§11) | .50 | .0049 | .0005 (+.0004) | .15–.26 | .009–.012 |
+   | .3 | .14 | .016 | .0011 (+.0013) | .57–.85 | 1.03–1.83 |
+   | 1 | .06 | .036 | .0023 (+.0020) | .79–.99 | 1.37–2.31 |
+   | 3 | .002 | .014 | .0010 (+.0004) | .93–1.00 | 1.68–2.00 |
+
+   At λ = 3 the pre-activations sit in the far tail (medians −3.5 to −4.4 for keys, below the trough at −1.28). There
+   `silu(x) ≈ x·eˣ`, so each pole is a dense exponential feature and a tied pair computes about `sinh u`. The lobe code is
+   a good student, at a quarter of TGA's e2e KL; the mixed regime at λ = 1, with some poles above threshold and some in
+   the lobe, does worse than either end. It spreads its work evenly over the four pairings and thinly over channels (the
+   top channel carries 0.4–1.4% of a layer's work), and its cards read as bulk. At λ = .3 a few poles still fire and read
+   cleanly (L14 kv4 c108's `k−`: the word after a sentence-opening connective, "Of⟪ course⟫", "This⟪ means⟫", "Because
+   I⟪ know⟫"). A rate penalty on SiLU poles would have to count the lobe.
+
+   Limits: one model, one seed per λ, 4k steps, a smooth rate surrogate (an exact L0 with a straight-through gradient
+   might differ), dead counts over 32 documents, and no blind rating.
