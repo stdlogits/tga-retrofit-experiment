@@ -116,3 +116,94 @@ def test_clamp_positive_q_gain():
     assert (layer.q_gain > 0).all()
     assert abs(layer.q_gain.min().item() - Q_GAIN_MIN) < 1e-8
     assert abs(layer.q_gain.max().item() - 3.0) < 1e-6
+
+
+def _split_layer(act: str, *, tied: bool, seed: int) -> TGALayer:
+    torch.manual_seed(seed)
+    sp = _tiny_spec()
+    layer = TGALayer(sp, split=True, act=act)
+    with torch.no_grad():
+        layer.q_proj.normal_(0, 0.2)
+        layer.k_proj.normal_(0, 0.2)
+        layer.q_gain.uniform_(0.5, 2.5)
+        layer.pin_mean.normal_(0, 0.5)
+        layer.pin_var.uniform_(0.2, 3.0)
+        if tied:
+            layer.q_proj_neg.copy_(-layer.q_proj)
+            layer.k_proj_neg.copy_(-layer.k_proj)
+            layer.pin_mean_neg.copy_(-layer.pin_mean)
+            layer.pin_var_neg.copy_(layer.pin_var)
+        else:
+            layer.q_proj_neg.normal_(0, 0.2)
+            layer.k_proj_neg.normal_(0, 0.2)
+            layer.pin_mean_neg.normal_(0, 0.5)
+            layer.pin_var_neg.uniform_(0.2, 3.0)
+    return layer.eval()
+
+
+def test_split_tied_poles_are_linear():
+    """Tied poles reproduce the linear coordinates: act(u) − act(−u) = u for SiLU and ReLU."""
+    from tga_retrofit.tga import rms_normalize
+
+    for act in ("silu", "relu"):
+        layer = _split_layer(act, tied=True, seed=5)
+        sp = layer.spec
+        x = torch.randn(2, 20, sp.d_model)
+        q, k = layer.qk(x)
+        q_raw = (x @ layer.q_proj.T).view(2, 20, sp.q_heads, sp.head_dim)
+        z = ((x @ layer.k_proj.T).view(2, 20, sp.kv_heads, sp.head_dim) - layer.pin_mean) * torch.rsqrt(
+            layer.pin_var + layer.pin_eps
+        )
+        q_lin = (rms_normalize(q_raw, layer.norm_eps) * layer.q_gain).transpose(1, 2)
+        k_lin = rms_normalize(z, layer.norm_eps).transpose(1, 2)
+        assert (q - q_lin).abs().max().item() < 1e-5, act
+        assert (k - k_lin).abs().max().item() < 1e-5, act
+
+
+def test_split_freeze_and_roundtrip():
+    layer = _split_layer("relu", tied=False, seed=6)
+    sp = layer.spec
+    frozen = layer.freeze()
+    x = torch.randn(2, 20, sp.d_model)
+    mask = causal_mask(20, x.device)
+    lp0 = layer.attn_logp(x, mask)
+    lp1 = frozen.attn_logp(x, mask)
+    assert (lp0 - lp1).abs().max().item() < 1e-5
+    restored = TGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=True).eval()
+    assert restored.split and restored.act == "relu"
+    assert (lp1 - restored.attn_logp(x, mask)).abs().max().item() < 1e-6
+    unfrozen = TGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=False).eval()
+    assert (lp0 - unfrozen.attn_logp(x, mask)).abs().max().item() < 1e-6
+
+
+def test_split_train_prep_matches_layer():
+    """The compiled training prep's functional form matches the layer's own training forward."""
+    from tga_retrofit.distill import _student_qk_split_train_fn
+
+    for act in ("silu", "relu"):
+        layer = _split_layer(act, tied=False, seed=7).train()
+        sp = layer.spec
+        x = torch.randn(3, 16, sp.d_model)
+        bufs = [b.clone() for b in (layer.pin_mean, layer.pin_var, layer.pin_mean_neg, layer.pin_var_neg)]
+        q0, k0 = layer.qk(x)
+        q1, k1 = _student_qk_split_train_fn(
+            x,
+            layer.q_proj,
+            layer.q_proj_neg,
+            layer.k_proj,
+            layer.k_proj_neg,
+            layer.q_bias,
+            layer.q_bias_neg,
+            layer.q_gain,
+            *bufs,
+            sp.q_heads,
+            sp.kv_heads,
+            sp.head_dim,
+            layer.pin_eps,
+            layer.norm_eps,
+            act == "relu",
+        )
+        assert (q0 - q1).abs().max().item() < 1e-5, act
+        assert (k0 - k1).abs().max().item() < 1e-5, act
+        for a, b in zip(bufs, (layer.pin_mean, layer.pin_var, layer.pin_mean_neg, layer.pin_var_neg)):
+            assert (a - b).abs().max().item() < 1e-6, act

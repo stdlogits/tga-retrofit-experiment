@@ -156,8 +156,50 @@ def _student_qk_train_fn(
     return q, k
 
 
+def _student_qk_split_train_fn(
+    x: Tensor,
+    q_proj: Tensor,
+    q_proj_neg: Tensor,
+    k_proj: Tensor,
+    k_proj_neg: Tensor,
+    q_bias: Tensor | None,
+    q_bias_neg: Tensor | None,
+    q_gain: Tensor,
+    pin_mean: Tensor,
+    pin_var: Tensor,
+    pin_mean_neg: Tensor,
+    pin_var_neg: Tensor,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    pin_eps: float,
+    norm_eps: float,
+    relu: bool,
+) -> tuple[Tensor, Tensor]:
+    """The pole split's QK prep: ``act(+) − act(−)`` on both sides, each key pole pinned on its own batch stats."""
+    B, T, _ = x.shape
+    xm = x.to(q_proj.dtype)
+    act = F.relu if relu else F.silu
+    q_pos = F.linear(xm, q_proj, q_bias).view(B, T, q_heads, head_dim).float()
+    q_neg = F.linear(xm, q_proj_neg, q_bias_neg).view(B, T, q_heads, head_dim).float()
+    q = (rms_normalize(act(q_pos) - act(q_neg), norm_eps) * q_gain).transpose(1, 2).contiguous()
+    ka = []
+    for w, mean, var in ((k_proj, pin_mean, pin_var), (k_proj_neg, pin_mean_neg, pin_var_neg)):
+        k_raw = F.linear(xm, w).view(B, T, kv_heads, head_dim).float()
+        flat = k_raw.reshape(-1, kv_heads, head_dim)
+        bm = flat.mean(dim=0)
+        bv = flat.var(dim=0, unbiased=False)
+        with torch.no_grad():
+            mean.mul_(1.0 - PIN_MOMENTUM).add_(bm, alpha=PIN_MOMENTUM)
+            var.mul_(1.0 - PIN_MOMENTUM).add_(bv, alpha=PIN_MOMENTUM)
+        ka.append(act((k_raw - bm) * torch.rsqrt(bv + pin_eps)))
+    k = rms_normalize(ka[0] - ka[1], norm_eps).transpose(1, 2).contiguous()
+    return q, k
+
+
 _compiled_teacher_qk = torch.compile(_teacher_qk_rope_fn, fullgraph=True, dynamic=False)
 _compiled_student_qk = torch.compile(_student_qk_train_fn, fullgraph=True, dynamic=False)
+_compiled_student_qk_split = torch.compile(_student_qk_split_train_fn, fullgraph=True, dynamic=False)
 
 
 def _layer_step_cuda(
@@ -190,20 +232,44 @@ def _layer_step_cuda(
             sp.q_norm_eps,
             sp.k_norm_eps,
         )
-    qs, ks = _compiled_student_qk(
-        x,
-        student.q_proj,
-        student.k_proj,
-        student.q_bias,
-        student.q_gain,
-        student.pin_mean,
-        student.pin_var,
-        sp.q_heads,
-        sp.kv_heads,
-        sp.head_dim,
-        student.pin_eps,
-        student.norm_eps,
-    )
+    if student.split:
+        qs, ks = _compiled_student_qk_split(
+            x,
+            student.q_proj,
+            student.q_proj_neg,
+            student.k_proj,
+            student.k_proj_neg,
+            student.q_bias,
+            student.q_bias_neg,
+            student.q_gain,
+            student.pin_mean,
+            student.pin_var,
+            student.pin_mean_neg,
+            student.pin_var_neg,
+            sp.q_heads,
+            sp.kv_heads,
+            sp.head_dim,
+            student.pin_eps,
+            student.norm_eps,
+            student.act == "relu",
+        )
+    elif student.act != "silu":
+        raise ValueError("The unsplit layer's compiled prep is SiLU only")
+    else:
+        qs, ks = _compiled_student_qk(
+            x,
+            student.q_proj,
+            student.k_proj,
+            student.q_bias,
+            student.q_gain,
+            student.pin_mean,
+            student.pin_var,
+            sp.q_heads,
+            sp.kv_heads,
+            sp.head_dim,
+            student.pin_eps,
+            student.norm_eps,
+        )
     return flash_attn_kl(
         qt,
         kt,
@@ -462,6 +528,8 @@ def distill(
     n_eval_layer: int = DEFAULT_N_EVAL_LAYER,
     device_name: str | None = None,
     seed: int = 0,
+    split: bool = False,
+    act: str = "silu",
     log=print,
 ) -> Path:
     """Stages 2 + 3: absorb ICA into NoPE canonical TGA layers and locally distill."""
@@ -470,7 +538,7 @@ def distill(
     compute_dtype = default_dtype(device)
     effective_ref = steps if ref_steps is None else ref_steps
     warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=effective_ref)
-    name = run_name or f"tga_s{steps}"
+    name = run_name or (f"split_{act}_s{steps}" if split else f"tga_s{steps}")
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
     SUMMARY.mkdir(parents=True, exist_ok=True)
@@ -478,7 +546,7 @@ def distill(
     t0 = time.time()
     use_triton = device.type == "cuda" and triton_available()
     log(
-        f"=== Stage 2+3 Distill [Canonical TGA]: {cache.model_id} | run={name} | "
+        f"=== Stage 2+3 Distill [{'pole split, ' + act if split else 'Canonical TGA'}]: {cache.model_id} | run={name} | "
         f"lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
         f"B={batch_size} dtype={compute_dtype} dev={device} triton={use_triton} ==="
     )
@@ -496,7 +564,7 @@ def distill(
         masks[l] = causal_mask(cache.seq_len, device, sliding_window=sp.sliding_window)
         ropes[l] = cache.rope_on(l, device)
         ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=compute_dtype).to(device)
-        st = TGALayer.from_teacher_and_basis(sp, cache.teacher_weights[l], bases[l]).to(device)
+        st = TGALayer.from_teacher_and_basis(sp, cache.teacher_weights[l], bases[l], split=split, act=act).to(device)
         x_cal = cache.load_x(l, calib_batch, device=device)
         cal_info = st.calibrate_init(ta, x_cal, ropes[l][0], ropes[l][1], masks[l], cache.skip)
         teachers[l] = ta
@@ -713,6 +781,8 @@ def distill(
         "dtype": str(compute_dtype),
         "device": str(device),
         "seed": seed,
+        "split": split,
+        "act": act,
     }
     metrics = {
         "config": config,
@@ -755,8 +825,12 @@ def _format_distill_report(m: dict, att_layers: list[int]) -> str:
         f"# TGA Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
         "",
         (
-            f"Canonical TGA (NoPE + unpinned pre-norm Q SiLU with `q_gain > 0` + pinned pre-norm K SiLU, "
-            f"ICA absorbed into `W_q`/`W_k`). `NorMuonH` + `NAdam` (`lr={cfg['lr']:g}`, "
+            (
+                f"Pole-split TGA (`{cfg['act']}(+) − {cfg['act']}(−)` on queries and pinned keys, poles tied at init; "
+                if cfg.get("split")
+                else "Canonical TGA (NoPE + unpinned pre-norm Q SiLU with `q_gain > 0` + pinned pre-norm K SiLU, "
+            )
+            + f"ICA absorbed into `W_q`/`W_k`). `NorMuonH` + `NAdam` (`lr={cfg['lr']:g}`, "
             f"WSD+rsqrt `ref={cfg['ref_steps']}`, `flat={cfg['flat_step']}`), "
             f"`{cfg['steps']}` local steps × batch `{cfg['batch_size']}` ({m['train_secs']:.1f}s, {m['ms_per_step']:.1f} ms/step)."
         ),

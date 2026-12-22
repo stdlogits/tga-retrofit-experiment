@@ -62,6 +62,8 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--n-eval-e2e", type=int, default=DEFAULT_N_EVAL_E2E)
     p.add_argument("--n-eval-layer", type=int, default=DEFAULT_N_EVAL_LAYER)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--split", action="store_true", help="Pole split: a + and a − pole per channel, tied at init")
+    p.add_argument("--act", default="silu", choices=["silu", "relu"], help="The poles' nonlinearity (relu needs --split)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -163,6 +165,8 @@ def main(argv: list[str] | None = None) -> None:
             n_eval_layer=args.n_eval_layer,
             device_name=args.device,
             seed=args.seed,
+            split=args.split,
+            act=args.act,
         )
         return
 
@@ -208,6 +212,8 @@ def main(argv: list[str] | None = None) -> None:
             n_eval_layer=args.n_eval_layer,
             device_name=args.device,
             seed=args.seed,
+            split=args.split,
+            act=args.act,
         )
         interpret_checkpoint(
             ckpt_path,

@@ -499,10 +499,9 @@ def build_optimizers(layers: dict[int, torch.nn.Module], *, lr: float = 3e-2) ->
     q_biases = []
     for l in sorted(layers):
         mod = layers[l]
-        matrices.extend([mod.q_proj, mod.k_proj])
+        matrices.extend(mod.matrices())
         q_gains.append(mod.q_gain)
-        if mod.q_bias is not None:
-            q_biases.append(mod.q_bias)
+        q_biases.extend(mod.biases())
 
     opt_m = NorMuonH([{"params": matrices, "lr": lr, "base_lr": lr}], lr=lr)
     nadam_groups = [{"params": q_gains, "lr": lr, "base_lr": lr, "min_val": Q_GAIN_MIN}]

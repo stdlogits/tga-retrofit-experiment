@@ -16,6 +16,14 @@ After distillation, ``freeze()`` folds ``(pin_mean, pin_var)`` directly into ``(
     k_bias_frozen = -pin_mean / sqrt(pin_var + eps)
 
 Deployed inference has zero runtime basis matrices, zero RoPE, and zero runtime pinning ops.
+
+Pole split (``split=True``): every channel gets a ``+`` and a ``−`` pole with rows of their own, and
+the poles are subtracted before the norms:
+    q = rms_normalize(act(q_raw⁺) − act(q_raw⁻)) * q_gain
+    k = rms_normalize(act(pin⁺(k_raw⁺)) − act(pin⁻(k_raw⁻)))
+so each channel's score ``q_c k_c`` keeps all four pole pairings (``++``, ``+−``, ``−+``, ``−−``) where
+the unsplit gate keeps ``++``. Initialized tied (``W⁻ = −W⁺``), the split reproduces the linear ICA
+coordinates exactly, since ``silu(u) − silu(−u) = relu(u) − relu(−u) = u``.
 """
 
 from __future__ import annotations
@@ -29,6 +37,7 @@ from .adapter import AttnSpec, TeacherAttention, apply_rope
 PIN_MOMENTUM = 0.05
 PIN_EPS = 1e-5
 Q_GAIN_MIN = 1e-4
+ACTS = {"silu": F.silu, "relu": F.relu}
 
 
 def rms_normalize(x: Tensor, eps: float = 1e-6) -> Tensor:
@@ -84,7 +93,11 @@ def absorb_ica_weights(
 
 
 class TGALayer(nn.Module):
-    """Canonical pre-norm SiLU TGA layer (NoPE, unpinned Q SiLU with ``q_gain > 0`` + pinned K SiLU)."""
+    """Canonical pre-norm SiLU TGA layer (NoPE, unpinned Q SiLU with ``q_gain > 0`` + pinned K SiLU).
+
+    With ``split=True`` each channel has a ``+`` and a ``−`` pole (``*_neg`` rows, biases and pinning
+    stats), and ``act`` picks the poles' nonlinearity (``silu`` or ``relu``).
+    """
 
     def __init__(
         self,
@@ -92,11 +105,17 @@ class TGALayer(nn.Module):
         *,
         pin_eps: float = PIN_EPS,
         norm_eps: float | None = None,
+        split: bool = False,
+        act: str = "silu",
     ):
         super().__init__()
+        if act not in ACTS:
+            raise ValueError(f"act must be one of {sorted(ACTS)}, got {act!r}")
         self.spec = spec
         self.pin_eps = float(pin_eps)
         self.norm_eps = float(norm_eps if norm_eps is not None else spec.q_norm_eps)
+        self.split = bool(split)
+        self.act = act
         self.frozen = False
 
         hq, hkv, hd, d = spec.q_heads, spec.kv_heads, spec.head_dim, spec.d_model
@@ -112,20 +131,50 @@ class TGALayer(nn.Module):
         self.register_buffer("pin_var", torch.ones(hkv, hd, dtype=torch.float32))
         self.register_buffer("k_bias_frozen", None)
 
+        if self.split:
+            self.q_proj_neg = nn.Parameter(torch.empty(hq * hd, d, dtype=torch.float32))
+            self.k_proj_neg = nn.Parameter(torch.empty(hkv * hd, d, dtype=torch.float32))
+            if spec.has_q_bias:
+                self.q_bias_neg = nn.Parameter(torch.zeros(hq * hd, dtype=torch.float32))
+            else:
+                self.register_parameter("q_bias_neg", None)
+            self.register_buffer("pin_mean_neg", torch.zeros(hkv, hd, dtype=torch.float32))
+            self.register_buffer("pin_var_neg", torch.ones(hkv, hd, dtype=torch.float32))
+            self.register_buffer("k_bias_neg_frozen", None)
+
+    def matrices(self) -> list[nn.Parameter]:
+        """The 2D projections ``NorMuonH`` trains (both poles' rows under the split)."""
+        out = [self.q_proj, self.k_proj]
+        if self.split:
+            out += [self.q_proj_neg, self.k_proj_neg]
+        return out
+
+    def biases(self) -> list[nn.Parameter]:
+        out = [self.q_bias] + ([self.q_bias_neg] if self.split else [])
+        return [b for b in out if b is not None]
+
     @classmethod
     def from_teacher_and_basis(
         cls,
         spec: AttnSpec,
         teacher_w: dict[str, Tensor | None],
         bases_per_kv: list[dict[str, Tensor | int]],
+        *,
+        split: bool = False,
+        act: str = "silu",
     ) -> TGALayer:
-        layer = cls(spec)
+        layer = cls(spec, split=split, act=act)
         Wq_init, Wk_init, bq_init = absorb_ica_weights(spec, teacher_w, bases_per_kv)
         with torch.no_grad():
             layer.q_proj.copy_(Wq_init)
             layer.k_proj.copy_(Wk_init)
             if layer.q_bias is not None and bq_init is not None:
                 layer.q_bias.copy_(bq_init)
+            if split:
+                layer.q_proj_neg.copy_(-Wq_init)
+                layer.k_proj_neg.copy_(-Wk_init)
+                if layer.q_bias_neg is not None and bq_init is not None:
+                    layer.q_bias_neg.copy_(-bq_init)
         return layer
 
     @torch.no_grad()
@@ -144,15 +193,20 @@ class TGALayer(nn.Module):
         device = self.q_proj.device
         x = x_calib.to(device=device, dtype=self.k_proj.dtype)
 
-        k_raw = F.linear(x, self.k_proj).view(B, T, sp.kv_heads, sp.head_dim).float()
-        k_valid = k_raw[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim)
-        self.pin_mean.copy_(k_valid.mean(dim=0))
-        self.pin_var.copy_(k_valid.var(dim=0, unbiased=False).clamp_min(1e-6))
+        pins = [(self.k_proj, self.pin_mean, self.pin_var)]
+        if self.split:
+            pins.append((self.k_proj_neg, self.pin_mean_neg, self.pin_var_neg))
+        for w, mean, var in pins:
+            k_raw = F.linear(x, w).view(B, T, sp.kv_heads, sp.head_dim).float()
+            k_valid = k_raw[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim)
+            mean.copy_(k_valid.mean(dim=0))
+            var.copy_(k_valid.var(dim=0, unbiased=False).clamp_min(1e-6))
 
-        q_raw = F.linear(x, self.q_proj, self.q_bias).view(B, T, sp.q_heads, sp.head_dim).float()
-        q_unit = rms_normalize(F.silu(q_raw), self.norm_eps).transpose(1, 2)
-        z = (k_raw - self.pin_mean) * torch.rsqrt(self.pin_var + self.pin_eps)
-        k_tga = rms_normalize(F.silu(z), self.norm_eps).transpose(1, 2)
+        was_training = self.training
+        self.eval()
+        q, k_tga = self.qk(x)
+        self.train(was_training)
+        q_unit = q / self.q_gain[None, :, None, :]
         k_rep = k_tga.repeat_interleave(sp.gqa_groups, dim=1) if sp.gqa_groups > 1 else k_tga
 
         qh_t, kh_t = teacher.qk(x_calib.to(device))
@@ -179,47 +233,66 @@ class TGALayer(nn.Module):
         return {"mean_q_gain": sum(scales) / len(scales), "min_q_gain": min(scales), "max_q_gain": max(scales)}
 
     def cast_working_weights(self, dtype: torch.dtype) -> None:
-        """Cast ``q_proj`` and ``k_proj`` working copies to ``dtype`` (after optimizer materializes FP32 masters)."""
-        self.q_proj.data = self.q_proj.data.to(dtype)
-        self.k_proj.data = self.k_proj.data.to(dtype)
-        if self.q_bias is not None:
-            self.q_bias.data = self.q_bias.data.to(dtype)
+        """Cast the projections' and biases' working copies to ``dtype`` (after optimizer materializes FP32 masters)."""
+        for p in self.matrices() + self.biases():
+            p.data = p.data.to(dtype)
 
     @torch.no_grad()
     def clamp_positive_q_gain(self, min_val: float = Q_GAIN_MIN) -> None:
         """Project ``q_gain`` onto ``[min_val, +inf)`` to keep every channel gain strictly positive."""
         self.q_gain.data.clamp_min_(min_val)
 
-    def _pin(self, k_raw: Tensor) -> Tensor:
+    def _pin(self, k_raw: Tensor, *, neg: bool = False) -> Tensor:
         """Standardize ``k_raw`` ``[B, T, KV, HD]`` in FP32 with gradients through batch stats during training."""
+        mean, var = (self.pin_mean_neg, self.pin_var_neg) if neg else (self.pin_mean, self.pin_var)
         kf = k_raw.float()
         if self.training:
             flat = kf.reshape(-1, kf.shape[-2], kf.shape[-1])
             bm = flat.mean(dim=0)
             bv = flat.var(dim=0, unbiased=False)
             with torch.no_grad():
-                self.pin_mean.mul_(1.0 - PIN_MOMENTUM).add_(bm, alpha=PIN_MOMENTUM)
-                self.pin_var.mul_(1.0 - PIN_MOMENTUM).add_(bv, alpha=PIN_MOMENTUM)
+                mean.mul_(1.0 - PIN_MOMENTUM).add_(bm, alpha=PIN_MOMENTUM)
+                var.mul_(1.0 - PIN_MOMENTUM).add_(bv, alpha=PIN_MOMENTUM)
             return (kf - bm) * torch.rsqrt(bv + self.pin_eps)
-        return (kf - self.pin_mean) * torch.rsqrt(self.pin_var + self.pin_eps)
+        return (kf - mean) * torch.rsqrt(var + self.pin_eps)
+
+    def _q_raw(self, xm: Tensor, *, neg: bool = False) -> Tensor:
+        sp = self.spec
+        B, T, _ = xm.shape
+        w, b = (self.q_proj_neg, self.q_bias_neg) if neg else (self.q_proj, self.q_bias)
+        return F.linear(xm, w, b).view(B, T, sp.q_heads, sp.head_dim).float()
+
+    def _k_z(self, xm: Tensor, *, neg: bool = False) -> Tensor:
+        """A pole's pinned pre-activation key ``[B, T, KV, HD]`` in FP32."""
+        sp = self.spec
+        B, T, _ = xm.shape
+        if self.frozen:
+            w, b = (self.k_proj_neg, self.k_bias_neg_frozen) if neg else (self.k_proj, self.k_bias_frozen)
+            return F.linear(xm, w, b.to(xm.dtype)).view(B, T, sp.kv_heads, sp.head_dim).float()
+        w = self.k_proj_neg if neg else self.k_proj
+        return self._pin(F.linear(xm, w).view(B, T, sp.kv_heads, sp.head_dim), neg=neg)
+
+    def poles(self, x: Tensor) -> dict[str, Tensor]:
+        """Each pole's pre-activation ``[B, T, heads, HD]``: ``q+``, ``k+`` and, under the split, ``q-``, ``k-``."""
+        xm = x.to(self.q_proj.dtype)
+        out = {"q+": self._q_raw(xm), "k+": self._k_z(xm)}
+        if self.split:
+            out["q-"] = self._q_raw(xm, neg=True)
+            out["k-"] = self._k_z(xm, neg=True)
+        return out
 
     def qk(self, x: Tensor, *, return_z: bool = False):
-        """Compute NoPE TGA ``(q, k)`` ``[B, H, T, HD]``, ``[B, KV, T, HD]`` in FP32 (and optionally key pre-SiLU ``z``)."""
-        sp = self.spec
-        B, T, _ = x.shape
-        xm = x.to(self.q_proj.dtype)
-
-        q_raw = F.linear(xm, self.q_proj, self.q_bias).view(B, T, sp.q_heads, sp.head_dim)
-        q = (rms_normalize(F.silu(q_raw.float()), self.norm_eps) * self.q_gain).transpose(1, 2)
-
-        if self.frozen:
-            z = F.linear(xm, self.k_proj, self.k_bias_frozen.to(xm.dtype)).view(B, T, sp.kv_heads, sp.head_dim).float()
-        else:
-            k_raw = F.linear(xm, self.k_proj).view(B, T, sp.kv_heads, sp.head_dim)
-            z = self._pin(k_raw)
-        k = rms_normalize(F.silu(z), self.norm_eps).transpose(1, 2)
-
-        return (q, k, z) if return_z else (q, k)
+        """Compute NoPE TGA ``(q, k)`` ``[B, H, T, HD]``, ``[B, KV, T, HD]`` in FP32 (and optionally the ``+`` pole's key pre-activation ``z``)."""
+        act = ACTS[self.act]
+        p = self.poles(x)
+        qa = act(p["q+"])
+        ka = act(p["k+"])
+        if self.split:
+            qa = qa - act(p["q-"])
+            ka = ka - act(p["k-"])
+        q = (rms_normalize(qa, self.norm_eps) * self.q_gain).transpose(1, 2)
+        k = rms_normalize(ka, self.norm_eps).transpose(1, 2)
+        return (q, k, p["k+"]) if return_z else (q, k)
 
     def attn_logp(self, x: Tensor, mask: Tensor, *, return_all: bool = False):
         """Compute NoPE TGA log attention probabilities ``[B, H, T, T]`` in FP32 (zero-copy GQA matmul)."""
@@ -237,65 +310,109 @@ class TGALayer(nn.Module):
         lp = logits.masked_fill(~mask, -1e9).log_softmax(dim=-1)
         return (lp, q, k, z) if return_all else lp
 
+    def _folded_key(self, *, neg: bool = False) -> tuple[Tensor, Tensor]:
+        """A pole's key projection with its pinning stats folded in: ``(k_proj_frozen, k_bias_frozen)``."""
+        sp = self.spec
+        if self.frozen:
+            return (
+                (self.k_proj_neg if neg else self.k_proj).float(),
+                (self.k_bias_neg_frozen if neg else self.k_bias_frozen).float(),
+            )
+        w = self.k_proj_neg if neg else self.k_proj
+        mean, var = (self.pin_mean_neg, self.pin_var_neg) if neg else (self.pin_mean, self.pin_var)
+        inv_std = torch.rsqrt(var + self.pin_eps)
+        wk = w.float().view(sp.kv_heads, sp.head_dim, sp.d_model)
+        return (
+            (wk * inv_std[:, :, None]).reshape(sp.kv_heads * sp.head_dim, sp.d_model),
+            (-mean * inv_std).reshape(sp.kv_heads * sp.head_dim),
+        )
+
     @torch.no_grad()
     def freeze(self) -> TGALayer:
         """Return a frozen copy with key pinning stats folded into ``(k_proj, k_bias_frozen)``."""
         sp = self.spec
-        out = TGALayer(sp, pin_eps=self.pin_eps, norm_eps=self.norm_eps).to(self.q_proj.device)
+        out = TGALayer(sp, pin_eps=self.pin_eps, norm_eps=self.norm_eps, split=self.split, act=self.act)
+        out = out.to(self.q_proj.device)
         out.q_proj.copy_(self.q_proj.float())
         out.q_gain.copy_(self.q_gain.float())
         if out.q_bias is not None and self.q_bias is not None:
             out.q_bias.copy_(self.q_bias.float())
         out.pin_mean.copy_(self.pin_mean)
         out.pin_var.copy_(self.pin_var)
-
-        if self.frozen:
-            out.k_proj.copy_(self.k_proj.float())
-            out.k_bias_frozen = self.k_bias_frozen.float().clone()
-        else:
-            inv_std_k = torch.rsqrt(self.pin_var + self.pin_eps)
-            wk = self.k_proj.float().view(sp.kv_heads, sp.head_dim, sp.d_model)
-            out.k_proj.copy_((wk * inv_std_k[:, :, None]).reshape(sp.kv_heads * sp.head_dim, sp.d_model))
-            out.k_bias_frozen = (-self.pin_mean * inv_std_k).reshape(sp.kv_heads * sp.head_dim)
+        wk, bk = self._folded_key()
+        out.k_proj.copy_(wk)
+        out.k_bias_frozen = bk.clone()
+        if self.split:
+            out.q_proj_neg.copy_(self.q_proj_neg.float())
+            if out.q_bias_neg is not None and self.q_bias_neg is not None:
+                out.q_bias_neg.copy_(self.q_bias_neg.float())
+            out.pin_mean_neg.copy_(self.pin_mean_neg)
+            out.pin_var_neg.copy_(self.pin_var_neg)
+            wk, bk = self._folded_key(neg=True)
+            out.k_proj_neg.copy_(wk)
+            out.k_bias_neg_frozen = bk.clone()
         out.frozen = True
         out.eval()
         return out
 
-    def export_state(self) -> dict[str, Tensor | float | None]:
+    def export_state(self) -> dict[str, Tensor | float | str | bool | None]:
         """Serialize both trainable and frozen weights for checkpointing."""
         f = self.freeze()
-        return {
-            "q_proj": self.q_proj.detach().float().cpu(),
-            "k_proj": self.k_proj.detach().float().cpu(),
-            "q_gain": self.q_gain.detach().float().cpu(),
-            "q_bias": None if self.q_bias is None else self.q_bias.detach().float().cpu(),
-            "pin_mean": self.pin_mean.detach().float().cpu(),
-            "pin_var": self.pin_var.detach().float().cpu(),
-            "k_proj_frozen": f.k_proj.detach().float().cpu(),
-            "k_bias_frozen": f.k_bias_frozen.detach().float().cpu(),
+
+        def cpu(t: Tensor | None) -> Tensor | None:
+            return None if t is None else t.detach().float().cpu()
+
+        state = {
+            "q_proj": cpu(self.q_proj),
+            "k_proj": cpu(self.k_proj),
+            "q_gain": cpu(self.q_gain),
+            "q_bias": cpu(self.q_bias),
+            "pin_mean": cpu(self.pin_mean),
+            "pin_var": cpu(self.pin_var),
+            "k_proj_frozen": cpu(f.k_proj),
+            "k_bias_frozen": cpu(f.k_bias_frozen),
             "pin_eps": self.pin_eps,
             "norm_eps": self.norm_eps,
+            "split": self.split,
+            "act": self.act,
         }
+        if self.split:
+            state.update(
+                {
+                    "q_proj_neg": cpu(self.q_proj_neg),
+                    "k_proj_neg": cpu(self.k_proj_neg),
+                    "q_bias_neg": cpu(self.q_bias_neg),
+                    "pin_mean_neg": cpu(self.pin_mean_neg),
+                    "pin_var_neg": cpu(self.pin_var_neg),
+                    "k_proj_neg_frozen": cpu(f.k_proj_neg),
+                    "k_bias_neg_frozen": cpu(f.k_bias_neg_frozen),
+                }
+            )
+        return state
 
     @classmethod
     def from_checkpoint_state(cls, spec: AttnSpec, state: dict, *, frozen: bool = True) -> TGALayer:
+        split = bool(state.get("split", False))
         layer = cls(
             spec,
             pin_eps=float(state.get("pin_eps", PIN_EPS)),
             norm_eps=float(state.get("norm_eps", spec.q_norm_eps)),
+            split=split,
+            act=str(state.get("act", "silu")),
         )
         with torch.no_grad():
-            layer.q_proj.copy_(state["q_proj"].float())
             layer.q_gain.copy_(state["q_gain"].float())
-            if layer.q_bias is not None and state.get("q_bias") is not None:
-                layer.q_bias.copy_(state["q_bias"].float())
-            layer.pin_mean.copy_(state["pin_mean"].float())
-            layer.pin_var.copy_(state["pin_var"].float())
-            if frozen:
-                layer.k_proj.copy_(state["k_proj_frozen"].float())
-                layer.k_bias_frozen = state["k_bias_frozen"].float().clone()
-                layer.frozen = True
-            else:
-                layer.k_proj.copy_(state["k_proj"].float())
-                layer.frozen = False
+            for sfx in [""] + (["_neg"] if split else []):
+                getattr(layer, f"q_proj{sfx}").copy_(state[f"q_proj{sfx}"].float())
+                qb = getattr(layer, f"q_bias{sfx}")
+                if qb is not None and state.get(f"q_bias{sfx}") is not None:
+                    qb.copy_(state[f"q_bias{sfx}"].float())
+                getattr(layer, f"pin_mean{sfx}").copy_(state[f"pin_mean{sfx}"].float())
+                getattr(layer, f"pin_var{sfx}").copy_(state[f"pin_var{sfx}"].float())
+                if frozen:
+                    getattr(layer, f"k_proj{sfx}").copy_(state[f"k_proj{sfx}_frozen"].float())
+                    setattr(layer, f"k_bias{sfx}_frozen", state[f"k_bias{sfx}_frozen"].float().clone())
+                else:
+                    getattr(layer, f"k_proj{sfx}").copy_(state[f"k_proj{sfx}"].float())
+            layer.frozen = frozen
         return layer
