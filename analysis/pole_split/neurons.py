@@ -37,7 +37,7 @@ from transformers import AutoTokenizer
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from pole_split import ctx, load_run  # noqa: E402
+from pole_split import ctx, load_run, lobes  # noqa: E402
 from tga_retrofit.adapter import causal_mask  # noqa: E402
 from tga_retrofit.cache import TeacherCache  # noqa: E402
 from tga_retrofit.paths import SUMMARY, cache_dir, model_stem  # noqa: E402
@@ -260,6 +260,8 @@ def main() -> None:
             res[name]["m"][l] = measure(layer, cache, l, idx, skip, device)
             res[name]["d"][l] = decoder_stats(layer)
             res[name].setdefault("c", {})[l] = constant_part(layer, cache, l, idx[:16], skip, device)
+            if layer.act == "silu":
+                res[name].setdefault("lobes", {})[l] = lobes(layer, cache, l, idx[:16], skip, device)
             m = res[name]["m"][l]
             print(f"{name} L{l}: active q {m['active']['q']:.1f} k {m['active']['k']:.1f}; carry90 q {m['carry90']['q']:.1f}")
 
@@ -394,6 +396,28 @@ def main() -> None:
                 lines.append(
                     f"| `{name}` | L{l} | {s} | {has_sib:.2f} | {float(dense.double().sum(-1).mean()):.1f} | "
                     f"{med(n_w)} | {med(busiest)} | {med(ratio)} |"
+                )
+
+    silu_runs = [name for name in args.runs if res[name].get("lobes")]
+    if silu_runs:
+        lines += [
+            "",
+            "## Negative lobes",
+            "",
+            "SiLU runs: each pole side's share of its |act| mass from pre-activations at or below the threshold (the lobe, "
+            "which the rate never counts), and the layer's attention KL with its own act and with ReLU in its place "
+            "(the lobes cut, nothing retrained), over 16 documents.",
+            "",
+            "| run | layer | lobe share q+ / k+ / q− / k− | layer KL | layer KL, lobes cut |",
+            "|---|---|---|---:|---:|",
+        ]
+        for name in silu_runs:
+            for l in L:
+                lb = res[name]["lobes"][l]
+                summary[name][str(l)]["lobes"] = lb
+                lines.append(
+                    f"| `{name}` | L{l} | " + " / ".join(f"{lb['lobe'][k]:.2f}" for k in ("q+", "k+", "q-", "k-"))
+                    + f" | {lb['kl_own']:.4f} | {lb['kl_relu']:.3f} |"
                 )
 
     lines += [
