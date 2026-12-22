@@ -185,6 +185,7 @@ def main() -> None:
     ap.add_argument("--card-runs", nargs="*", default=None, help="Runs to draw cards for (default: every --runs)")
     ap.add_argument("--n-docs", type=int, default=32)
     ap.add_argument("--pairs", type=int, default=4, help="Pair cards per layer")
+    ap.add_argument("--sparse", type=int, default=0, help="Cards per layer and side for the sparse neurons (≤ 10%) with the most work")
     ap.add_argument("--tag", default=None)
     args = ap.parse_args()
 
@@ -268,6 +269,37 @@ def main() -> None:
 
     lines += [
         "",
+        "## Rates of live neurons",
+        "",
+        "Quantiles of the live neurons' firing rates per side, the shares of live neurons firing on more than 7%, 10% "
+        "and 50% of tokens, and the share of the side's work carried by live neurons firing on 10% or fewer.",
+        "",
+        "| run | layer | side | p10 | p50 | p90 | max | > 7% | > 10% | > 50% | work ≤ 10% |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name in args.runs:
+        for l in L:
+            m = res[name]["m"][l]
+            for s in "qk":
+                r = m["rate"][s].flatten()
+                r = r[r > LIVE].double()
+                if not r.numel():
+                    continue
+                qs = [float(r.quantile(t)) for t in (0.1, 0.5, 0.9)]
+                over = [float((r > t).double().mean()) for t in (0.07, 0.1, 0.5)]
+                rr, w = m["rate"][s], m["nwork"][s]
+                sparse_work = float(w[(rr > LIVE) & (rr <= 0.1)].sum() / w.sum().clamp_min(1e-12))
+                summary[name][str(l)][s].update(
+                    {"p50": qs[1], "p90": qs[2], "over7": over[0], "over10": over[1], "sparse_work": sparse_work}
+                )
+                lines.append(
+                    f"| `{name}` | L{l} | {s} | {qs[0]:.3f} | {qs[1]:.3f} | {qs[2]:.3f} | {float(r.max()):.3f} | "
+                    + " | ".join(f"{o:.2f}" for o in over)
+                    + f" | {sparse_work:.2f} |"
+                )
+
+    lines += [
+        "",
         "## The decoder",
         "",
         "Over live neurons: cos of each write direction to its start (`±e_c`); the mirror cos of a channel's two neurons "
@@ -330,6 +362,34 @@ def main() -> None:
                     *cards("q", h, a),
                     "- **key**",
                     *cards("k", g, b),
+                    "",
+                ]
+
+    for name in (args.runs if args.card_runs is None else args.card_runs) if args.sparse else ():
+        lines += ["", f"## Sparse neuron cards: `{name}`", ""]
+        lines += [
+            f"Per layer and side, the {args.sparse} live neurons firing on 10% of tokens or fewer with the most work, "
+            "with each one's share of its side's work.",
+            "",
+        ]
+        layers = res[name]["layers"]
+        for l in L:
+            layer, m = layers[l], res[name]["m"][l]
+            picks, shares = [], {}
+            for s in "qk":
+                rr, w = m["rate"][s], m["nwork"][s]
+                masked = torch.where((rr > LIVE) & (rr <= 0.1), w, torch.zeros_like(w))
+                for f in masked.flatten().argsort(descending=True)[: args.sparse].tolist():
+                    hh, nn = divmod(f, N)
+                    picks.append((s, hh, nn))
+                    shares[(s, hh, nn)] = float(w[hh, nn] / w.sum())
+            tops = top_contexts(layer, cache, l, idx, res[name]["skip"], picks, device)
+            for s, hh, nn in picks:
+                lines += [
+                    f"### L{l}: {name_neuron(s, hh, nn, HD)}: rate {float(m['rate'][s][hh, nn]):.3f}, "
+                    f"{100 * shares[(s, hh, nn)]:.2f}% of the side's work",
+                    "",
+                    *[f"- `{v:+.2f}` {ctx(tok, cache.docs[dd], pos)}" for v, dd, pos in tops[(s, hh, nn)]],
                     "",
                 ]
 
