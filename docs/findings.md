@@ -915,3 +915,53 @@ hinge --sparse 3`); tables, pair cards and cards for the sparse neurons doing th
    Limits: one model, one seed per λ, 4k steps, a smooth surrogate for the rate (the cap is on the soft rate, so hard
    rates sit a little under it), counts over 32 documents, card reads by one reader from 18 cards a run, and no blind
    rating.
+
+## 15. The rate hinge with a learned decoder
+
+*§14's hinge (`relu(r_n − .07)` on each neuron's soft rate) on §13's learned decoder (`[I | −I]` at init), λ ∈ {1, 3,
+10, 30}, otherwise §12's recipe. Read with the neuron analysis as in §13 and §14, plus two measures of shared directions.
+A signed axis's writers are the neurons writing within cos .5 of `±e_c`. Each head's constant part is the mean pre-norm
+write over tokens: its share of the write's mean square, the live neurons writing within cos .5 of it, and the rate at
+which any of them fires (16 documents). Code on the `pole-split` branch (`--decoder --rate-target`,
+`analysis/pole_split/neurons.py --tag dec_hinge --sparse 3`); tables and cards in
+`data/summary/neurons_olmicro-810m-base_dec_hinge.md`.*
+
+| λ | decoder | neurons firing per token, q; k | layer KL | e2e KL (Δloss) | busiest neuron's rate | work in neurons ≤ 10% | constant query part: share; writers; busiest writer |
+|---|---|---|---:|---:|---:|---:|---|
+| 3 (§12) | fixed | 17–20; 18–19 | .244 | .0190 (+.0195) | 1.00 | .04–.13 | .50–.70; 1; 1.00 |
+| 3 | fixed | 20–23; 26–27 | .222 | .0154 (+.0162) | 1.00 | .23–.42 | .38–.62; 1; 1.00 |
+| 3 | learned | 17–20; 24–25 | **.211** | **.0148 (+.0162)** | 1.00 | .42–.62 | .31–.50; 2; .91–1.00 |
+| 10 | fixed | 13–14; 17–18 | .359 | .0250 (+.0261) | .90–1.00 | .48–.74 | .30–.54; 1; .99–1.00 |
+| 10 | learned | 12–13; 16 | .311 | .0228 (+.0223) | .21–.99 | .87–.99 | .18–.29; 9–23; .07 |
+| 30 | fixed | 11–12; 15 | .447 | .0303 (+.0309) | .46–1.00 | .61–.86 | .18–.44; 1; .91–.99 |
+| 30 | learned | 10–11; 15 | .344 | .0265 (+.0257) | **.07–.10** | **.92–1.00** | .16–.27; 10–30; .07 |
+
+At λ = 1 the two decoders match (layer KL .102 learned, .105 fixed).
+
+1. **The learned decoder tiles what the cap would otherwise keep dense.** Under the fixed decoder each head's constant
+   query part is written by one always-on neuron. Under the learned decoder at λ ≥ 10 it is written by 9–30 neurons,
+   each at the cap (7%), which together fire on 48–87% of tokens. The keys do the same at λ = 30 (13–23 writers, 57–75%
+   together). Under the fixed decoder the keys' constant part vanishes instead (≤ .03 of the write at λ ≥ 10).
+2. **Tiling buys back part of the cap's cost.** The layer KL falls by .05 at λ = 10 and .10 at λ = 30, and the e2e KL by
+   .002–.004. At λ = 3 the hinge with a learned decoder edges out §12 at about the same count of query neurons per
+   token, though with more key neurons. From λ = 10 there is no §12 run at the same count to set against it.
+3. **No neuron is dense at λ = 30.** The busiest neuron in a layer fires on 7–10% of tokens, neurons firing on 10% or
+   fewer do 92–100% of the work, and 8–20% of live neurons have a sibling within cos .5 (2–6% under §12's penalty).
+   The decoder columns move far from their start (median cos .26–.32) and from their mirror partners (.09–.14).
+4. **The pairs with the most work are sparse on both sides, and the work spreads thin.** The top pair carries 0.1–0.2% of
+   its layer's pair work, against 1.3–4.3% under the fixed decoder, where the dense query neurons hold the top pairs.
+   Most top pairs keep a query and a key neuron from the same starting channel, and they read as matching content:
+   - " the" onto earlier " the" (L4 q+41 → k+41);
+   - a sentence's final "." onto earlier sentence ends (L4 q−101 → k−101);
+   - " as" onto " that" and " which" (L4 q+79 → k+79: "Furthermore,⟪ as⟫" onto "so⟪ that⟫", "chart⟪ which⟫");
+   - places onto places (L9 q+97 → k+97: "moving to the⟪ state⟫", "in a⟪ Montreal⟫" onto "⟪ USA⟫", "⟪ Mexico⟫",
+     "⟪ Colombia⟫", "⟪ Kansas⟫");
+   - a piece of a rare word onto the same piece earlier ("⟪ sk⟫ates", "sal⟪iv⟫ary" in both lists of L14 q+44 →
+     k+44; "The⟪ IN⟫SE", "⟪ IM⟫ST" in L4 q+102 → k+102), which looks like duplicate-token matching;
+   - paragraph and quote openings onto " the" (L14 q+21 → k+21).
+
+   Two of L9's top four pairs are a sparse query neuron onto a first-token key neuron (§13, point 4).
+
+   Limits: one model, one seed per λ and decoder, 4k steps, the soft-rate surrogate (hard rates sit a little under the
+   cap), counts over 32 documents and the constant part over 16, the direction measures' cos .5 cut, card reads by one
+   reader, and no blind rating.
