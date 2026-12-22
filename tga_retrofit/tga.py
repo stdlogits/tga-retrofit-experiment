@@ -26,7 +26,7 @@ the unsplit gate keeps ``++``. Initialized tied (``W⁻ = −W⁺``), the split 
 coordinates exactly, since ``silu(u) − silu(−u) = relu(u) − relu(−u) = u``.
 
 Thresholds (``thresh=True``, split only): every pole gets a learned threshold ``θ``, zero at init, and
-fires on ``act(u − θ)``; a firing-rate penalty (``pole_rate``) is what moves them.
+fires on ``act(u − θ)``; a firing-rate penalty (``pole_rates``, ``rate_penalty``) is what moves them.
 
 Learned decoder (``decoder=True``, split only): each head's ``2·HD`` poles write learned directions,
 ``q_pre = D [act(+); act(−)]``, with ``D`` a ``[HD, 2·HD]`` matrix per head (``[I | −I]`` at init, so
@@ -49,10 +49,10 @@ RATE_TAU = 0.25
 POLE_KEYS = ("q+", "k+", "q-", "k-")
 
 
-def pole_rate(p: dict[str, Tensor], skip: int, tau: float = RATE_TAU) -> Tensor:
-    """The poles' soft firing rate, the mean over poles, tokens past ``skip`` and channels of
-    ``sigmoid(u / (tau · std(u)))`` for each pole's thresholded pre-activation ``u``, the std per
-    channel over the batch and detached. Scale-free per channel; ``tau`` sets how wide a band
+def pole_rates(p: dict[str, Tensor], skip: int, tau: float = RATE_TAU) -> Tensor:
+    """Each pole's soft firing rate over the batch, all poles flattened: the mean over tokens past
+    ``skip`` of ``sigmoid(u / (tau · std(u)))`` for the pole's thresholded pre-activation ``u``, the
+    std per pole over the batch and detached. Scale-free per pole; ``tau`` sets how wide a band
     around the threshold the gradient sees."""
     rates = []
     for key in POLE_KEYS:
@@ -60,8 +60,14 @@ def pole_rate(p: dict[str, Tensor], skip: int, tau: float = RATE_TAU) -> Tensor:
             continue
         z = p[key][:, skip:].float()
         s = z.detach().flatten(0, 1).std(dim=0).clamp_min(1e-6)
-        rates.append(torch.sigmoid(z / (tau * s)).mean())
-    return torch.stack(rates).mean()
+        rates.append(torch.sigmoid(z / (tau * s)).mean(dim=(0, 1)).flatten())
+    return torch.cat(rates)
+
+
+def rate_penalty(rates: Tensor, target: float = 0.0) -> Tensor:
+    """The mean soft rate, or with a ``target`` the mean excess over it, ``relu(r − target)``: a hinge
+    that leaves poles firing at or under the target alone."""
+    return (rates - target).clamp_min(0).mean() if target > 0 else rates.mean()
 
 
 def rms_normalize(x: Tensor, eps: float = 1e-6) -> Tensor:

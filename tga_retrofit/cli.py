@@ -71,6 +71,12 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
         help="With --split: a learned threshold per pole and this weight on the poles' soft firing rate",
     )
     p.add_argument(
+        "--rate-target",
+        type=float,
+        default=0.0,
+        help="With --rate-lambda: penalize only each pole's soft rate over this target (a hinge), not the mean rate",
+    )
+    p.add_argument(
         "--decoder", action="store_true", help="With --split: each head's poles write through a learned decoder, [I | -I] at init"
     )
 
@@ -177,6 +183,7 @@ def main(argv: list[str] | None = None) -> None:
             split=args.split,
             act=args.act,
             rate_lambda=args.rate_lambda,
+            rate_target=args.rate_target,
             decoder=args.decoder,
         )
         return
@@ -226,6 +233,7 @@ def main(argv: list[str] | None = None) -> None:
             split=args.split,
             act=args.act,
             rate_lambda=args.rate_lambda,
+            rate_target=args.rate_target,
             decoder=args.decoder,
         )
         interpret_checkpoint(

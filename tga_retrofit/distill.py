@@ -46,7 +46,7 @@ from .cache import (
 from .kernels import flash_attn_kl, triton_available
 from .optim import build_optimizers, lr_multiplier, resolve_schedule, set_lr_multiplier
 from .paths import SUMMARY, ica_path, model_stem, run_dir
-from .tga import PIN_MOMENTUM, POLE_KEYS, RATE_TAU, TGALayer, pole_rate, rms_normalize
+from .tga import PIN_MOMENTUM, POLE_KEYS, RATE_TAU, TGALayer, pole_rates, rate_penalty, rms_normalize
 
 DEFAULT_LR = 3e-2
 DEFAULT_BATCH_SIZE = 16
@@ -291,9 +291,10 @@ def _layer_step_fallback(
     sin: Tensor | None,
     mask: Tensor,
     skip: int,
+    rate_target: float = 0.0,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-    """The layer's attention KL and, with pole thresholds, the poles' soft firing rate (the penalty)
-    and their hard rates ``[q+, k+, q−, k−]`` past ``skip``."""
+    """The layer's attention KL and, with pole thresholds, the rate penalty and the poles' rates past
+    ``skip``: ``[soft mean, hard q+, k+, q−, k−, share of poles whose hard rate passes the target]``."""
     with torch.no_grad():
         lp_t, _, _ = teacher.attn_logp(x, cos, sin, mask)
     if not student.thresh:
@@ -301,9 +302,12 @@ def _layer_step_fallback(
     p = student.poles(x)
     q, k = student.qk_from_poles(p)
     kl = kl_rows(lp_t, student.logp(q, k, mask))[..., skip:].mean()
+    rates = pole_rates(p, skip)
     with torch.no_grad():
-        hard = torch.stack([(p[key][:, skip:] > 0).float().mean() for key in POLE_KEYS])
-    return kl, pole_rate(p, skip), hard
+        fired = [(p[key][:, skip:] > 0).float().mean(dim=(0, 1)).flatten() for key in POLE_KEYS]
+        over = (torch.cat(fired) > rate_target).float().mean() if rate_target > 0 else rates.new_zeros(())
+        stats = torch.stack([rates.mean(), *(f.mean() for f in fired), over])
+    return kl, rate_penalty(rates, rate_target), stats
 
 
 def _load_ica_bases(cache: TeacherCache) -> dict[int, list[dict[str, Tensor | int]]]:
@@ -541,6 +545,7 @@ def distill(
     split: bool = False,
     act: str = "silu",
     rate_lambda: float = 0.0,
+    rate_target: float = 0.0,
     decoder: bool = False,
     log=print,
 ) -> Path:
@@ -553,7 +558,14 @@ def distill(
     thresh = rate_lambda > 0
     if (thresh or decoder) and not split:
         raise ValueError("The firing-rate penalty and the learned decoder need the pole split")
-    variant = f"split_{act}" + ("_dec" if decoder else "") + (f"_rate{rate_lambda:g}" if thresh else "")
+    if rate_target > 0 and not thresh:
+        raise ValueError("A rate target needs the rate penalty (--rate-lambda)")
+    variant = (
+        f"split_{act}"
+        + ("_dec" if decoder else "")
+        + (f"_hinge{rate_target:g}" if rate_target > 0 else "")
+        + (f"_rate{rate_lambda:g}" if thresh else "")
+    )
     name = run_name or (f"{variant}_s{steps}" if split else f"tga_s{steps}")
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -562,7 +574,7 @@ def distill(
     t0 = time.time()
     use_triton = device.type == "cuda" and triton_available() and not thresh and not decoder
     log(
-        f"=== Stage 2+3 Distill [{'pole split, ' + act + (', learned decoder' if decoder else '') + (f', rate λ={rate_lambda:g}' if thresh else '') if split else 'Canonical TGA'}]: {cache.model_id} | run={name} | "
+        f"=== Stage 2+3 Distill [{'pole split, ' + act + (', learned decoder' if decoder else '') + (f', rate λ={rate_lambda:g}' if thresh else '') + (f' over {rate_target:g}' if rate_target > 0 else '') if split else 'Canonical TGA'}]: {cache.model_id} | run={name} | "
         f"lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
         f"B={batch_size} dtype={compute_dtype} dev={device} triton={use_triton} ==="
     )
@@ -664,7 +676,7 @@ def distill(
 
         running_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
         running_rate = torch.zeros((), device=device, dtype=torch.float32)
-        running_hard = torch.zeros(len(POLE_KEYS), device=device, dtype=torch.float32)
+        running_hard = torch.zeros(len(POLE_KEYS) + 2, device=device, dtype=torch.float32)
         t_grp = time.time()
         try:
             for step in range(steps):
@@ -690,10 +702,12 @@ def distill(
                     if use_triton:
                         loss_l = _layer_step_cuda(teachers[l], students[l], x, cos, sin, skip)
                     else:
-                        loss_l, rate_l, hard_l = _layer_step_fallback(teachers[l], students[l], x, cos, sin, masks[l], skip)
+                        loss_l, rate_l, stats_l = _layer_step_fallback(
+                            teachers[l], students[l], x, cos, sin, masks[l], skip, rate_target
+                        )
                         if rate_l is not None:
                             running_rate += rate_l.detach()
-                            running_hard += hard_l
+                            running_hard += stats_l
                             (loss_l + rate_lambda * rate_l).backward()
                             running_loss_gpu += loss_l.detach()
                             continue
@@ -709,12 +723,16 @@ def distill(
                     running_loss_gpu.zero_()
                     rate_msg = ""
                     if thresh:
-                        soft = running_rate.item() / (count * len(grp))
-                        hard = (running_hard / (count * len(grp))).tolist()
+                        pen = running_rate.item() / (count * len(grp))
+                        soft, *hard, over = (running_hard / (count * len(grp))).tolist()
                         running_rate.zero_()
                         running_hard.zero_()
-                        hist_rate.append({"step": step + 1, "soft": soft, **dict(zip(POLE_KEYS, hard))})
+                        rec = {"step": step + 1, "soft": soft, **dict(zip(POLE_KEYS, hard))}
                         rate_msg = f" | rate={soft:.3f} (" + " ".join(f"{k}={v:.2f}" for k, v in zip(POLE_KEYS, hard)) + ")"
+                        if rate_target > 0:
+                            rec.update({"excess": pen, "over": over})
+                            rate_msg += f" excess={pen:.4f} over={over:.3f}"
+                        hist_rate.append(rec)
                     if len(groups) == 1:
                         hist_local.append(avg)
                     dt = time.time() - t_grp
@@ -817,6 +835,7 @@ def distill(
         "split": split,
         "act": act,
         "rate_lambda": rate_lambda,
+        "rate_target": rate_target,
         "decoder": decoder,
         "rate_tau": RATE_TAU,
     }
@@ -866,7 +885,8 @@ def _format_distill_report(m: dict, att_layers: list[int]) -> str:
                 f"Pole-split TGA (`{cfg['act']}(+) − {cfg['act']}(−)` on queries and pinned keys, poles tied at init"
                 + (", each head's poles writing through a learned decoder (`[I | −I]` at init)" if cfg.get("decoder") else "")
                 + (
-                    f", a learned threshold per pole and a firing-rate penalty `λ={cfg['rate_lambda']:g}` (soft rate, `τ={cfg['rate_tau']:g}`)"
+                    f", a learned threshold per pole and a firing-rate penalty `λ={cfg['rate_lambda']:g}` (soft rate, `τ={cfg['rate_tau']:g}`"
+                    + (f", a hinge on each pole's rate over `{cfg['rate_target']:g}`)" if cfg.get("rate_target") else ")")
                     if cfg.get("rate_lambda")
                     else ""
                 )
@@ -920,6 +940,7 @@ def _format_distill_report(m: dict, att_layers: list[int]) -> str:
             "",
             f"Pole firing rates over the last logged steps (training batches, past `skip`): soft `{r['soft']:.3f}`; "
             + ", ".join(f"`{k}` {r[k]:.3f}" for k in POLE_KEYS)
+            + (f"; poles over the target `{r['over']:.3f}`, mean excess `{r['excess']:.4f}`" if "over" in r else "")
             + ".",
         ]
     lines.append("")

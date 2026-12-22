@@ -224,12 +224,12 @@ def test_zero_thresholds_change_nothing():
 
 def test_pole_rate_moves_thresholds():
     """The soft rate sits near each pole's hard rate, and lowering it raises every threshold."""
-    from tga_retrofit.tga import pole_rate
+    from tga_retrofit.tga import pole_rates, rate_penalty
 
     layer = _split_layer("relu", tied=False, seed=9, thresh=True).train()
     x = torch.randn(4, 64, layer.spec.d_model)
     p = layer.poles(x)
-    soft = pole_rate(p, skip=1)
+    soft = rate_penalty(pole_rates(p, skip=1))
     hard = torch.stack([(u[:, 1:] > 0).float().mean() for u in p.values()]).mean()
     assert abs(soft.item() - hard.item()) < 0.05
     soft.backward()
@@ -263,3 +263,18 @@ def test_decoder_freeze_and_roundtrip():
     restored = TGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=True).eval()
     assert restored.decoder
     assert (lp1 - restored.attn_logp(x, mask)).abs().max().item() < 1e-6
+
+
+def test_hinge_spares_rare_poles():
+    """Under a hinge only poles firing over the target feel the penalty; the rest get no gradient."""
+    from tga_retrofit.tga import pole_rates, rate_penalty
+
+    layer = _split_layer("relu", tied=False, seed=12, thresh=True).train()
+    x = torch.randn(4, 64, layer.spec.d_model)
+    rates = pole_rates(layer.poles(x), skip=1)
+    target = float(rates.median())
+    rate_penalty(rates, target).backward()
+    grads = torch.cat([t.grad.flatten() for t in (layer.q_thresh, layer.k_thresh, layer.q_thresh_neg, layer.k_thresh_neg)])
+    over = rates.detach() > target
+    assert (grads[~over] == 0).all()
+    assert (grads[over] < 0).all()
