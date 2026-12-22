@@ -34,6 +34,7 @@ from tga_retrofit.tga import ACTS, TGALayer  # noqa: E402
 
 PAIRS = ("++", "+-", "-+", "--")
 SIDES = ("q+", "q-", "k+", "k-")
+LIVE = 1e-3
 
 
 def load_run(model: str, name: str, device: torch.device) -> tuple[dict, dict[int, TGALayer]]:
@@ -164,9 +165,14 @@ def main() -> None:
     ap.add_argument("--baseline", default=None, help="A canonical TGA run, for its work and its cards")
     ap.add_argument("--n-docs", type=int, default=32)
     ap.add_argument("--cards", type=int, default=3, help="Cards per layer")
+    ap.add_argument("--tag", default=None, help="Suffix for the output files")
+    ap.add_argument("--device", default=None, help="Torch device (the sums are float64, which MPS lacks; default: cuda, else cpu)")
+    ap.add_argument("--card-runs", nargs="*", default=None, help="Runs to draw cards for (default: every --runs)")
     args = ap.parse_args()
 
-    device = default_device()
+    device = torch.device(args.device) if args.device else default_device()
+    if device.type == "mps":
+        device = torch.device("cpu")
     cache = TeacherCache(cache_dir(args.model, args.seq_len))
     idx = cache.eval_indices[: args.n_docs]
     tok = AutoTokenizer.from_pretrained(args.model)
@@ -247,10 +253,62 @@ def main() -> None:
                     f"{med(m['corr'][side]):+.2f} |"
                 )
 
+    lines += [
+        "",
+        "## Firing",
+        "",
+        "Per pole side and layer: the mean firing rate over channels, the share of poles that never fire on these "
+        "documents (dead), the shares firing on under 10% and over 50% of tokens, and the median threshold (keys in "
+        "pinned standard deviations; 0 without thresholds).",
+        "",
+        "| run | layer | side | mean rate | dead | < 10% | > 50% | median θ |",
+        "|---|---|---|---:|---:|---:|---:|---:|",
+    ]
+    live_rows = []
+    for name in args.runs:
+        for l in L:
+            layer, m = res[name]["layers"][l], res[name]["m"][l]
+            if not layer.split:
+                continue
+            for side in "qk":
+                lp, lm = m["rate"][side + "+"].flatten() > LIVE, m["rate"][side + "-"].flatten() > LIVE
+                both, one = lp & lm, lp ^ lm
+                mir, corr = m["untie"][side]["mirror"].flatten(), m["corr"][side].flatten()
+                med = lambda t: f"{float(t.median()):.2f}" if t.numel() else "—"  # noqa: E731
+                live_rows.append(
+                    f"| `{name}` | L{l} | {side} | {float(both.double().mean()):.2f} / {float(one.double().mean()):.2f} / "
+                    f"{float((~lp & ~lm).double().mean()):.2f} | {med(mir[both])} | {med(corr[both])} | {med(mir[one])} |"
+                )
+            for side in SIDES:
+                r = m["rate"][side].flatten()
+                th = (
+                    float(getattr(layer, f"{side[0]}_thresh" + ("_neg" if side[1] == "-" else "")).float().median())
+                    if layer.thresh
+                    else 0.0
+                )
+                lines.append(
+                    f"| `{name}` | L{l} | {side} | {float(r.mean()):.3f} | {float((r < 1e-4).double().mean()):.3f} | "
+                    f"{float((r < 0.1).double().mean()):.3f} | {float((r > 0.5).double().mean()):.3f} | {th:+.2f} |"
+                )
+
+    lines += [
+        "",
+        "## Live pairs",
+        "",
+        f"Channels by how many of a side's two poles fire on these documents (rate above {LIVE:g}), and the mirror "
+        "cosine and pre-activation correlation of the pairs where both live (a dead pole's row gets no gradient through "
+        "the KL and drifts, so the aggregate untying above mixes in dead rows).",
+        "",
+        "| run | layer | side | channels with 2 / 1 / 0 live poles | mirror cos, both live | corr, both live | mirror cos, one live |",
+        "|---|---|---|---|---:|---:|---:|",
+        *live_rows,
+    ]
+
     summary = {
         name: {
             str(l): {
                 "work_share": [float(res[name]["m"][l]["work"][i].sum() / res[name]["m"][l]["work"].sum()) for i in range(4)],
+                "rate": {side: float(res[name]["m"][l]["rate"][side].mean()) for side in res[name]["m"][l]["rate"]},
                 **(
                     {
                         side: {k: float(v.median()) for k, v in res[name]["m"][l]["untie"][side].items()}
@@ -265,7 +323,7 @@ def main() -> None:
         for name in names
     }
 
-    for name in args.runs:
+    for name in args.runs if args.card_runs is None else args.card_runs:
         lines += ["", f"## Cards: `{name}`", ""]
         if args.baseline:
             lines += [f"Each card shows the split's four pole sides, then `{args.baseline}`'s channel of the same index.", ""]
@@ -319,7 +377,7 @@ def main() -> None:
                             lines.append(f"  - `{val:+.2f}` {ctx(tok, cache.docs[d], pos)}")
                 lines.append("")
 
-    stem = model_stem(args.model)
+    stem = model_stem(args.model) + (f"_{args.tag}" if args.tag else "")
     (SUMMARY / f"pole_split_{stem}.md").write_text("\n".join(lines) + "\n")
     (SUMMARY / f"pole_split_{stem}.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"wrote {SUMMARY / f'pole_split_{stem}.md'}")
