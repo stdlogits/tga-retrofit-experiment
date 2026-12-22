@@ -3,7 +3,8 @@ learned under ``--decoder``), measured the same way for both.
 
 Per run and layer, on held-out documents:
 
-- sparsity: each neuron's firing rate, the dead share, neurons firing per token, and how many neurons carry 90% of
+- sparsity: each neuron's firing rate, the dead share, first-token neurons (silent past ``skip`` but firing at the
+  first position, the attention sink, which the rate penalty never sees), neurons firing per token, and how many neurons carry 90% of
   what a token's query or key is written from (``|ẑ_a| · ‖d_a‖``, ``ẑ`` the activation after the side's RMS norm);
 - the decoder: each neuron's write direction against its start (``±e_c``), against its mirror partner's, and its
   largest overlap with any other neuron's in the head (0 for the fixed decoder, whose directions are the axes);
@@ -63,6 +64,8 @@ def measure(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: 
     N = 2 * HD
     dt = torch.float64
     fire = {s: torch.zeros(H if s == "q" else KV, N, device=device, dtype=dt) for s in "qk"}
+    first = {s: torch.zeros_like(fire[s]) for s in "qk"}
+    first_act = {s: torch.zeros_like(fire[s]) for s in "qk"}
     active = {s: 0.0 for s in "qk"}
     carry = {s: 0.0 for s in "qk"}
     silent = {s: 0.0 for s in "qk"}
@@ -78,6 +81,9 @@ def measure(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: 
         for s in "qk":
             z = P["z" + s][:, sl]  # [B, T', heads, N]
             fire[s] += (z > 0).sum(dim=(0, 1)).to(dt)
+            z0 = P["z" + s][:, 0]  # [B, heads, N]
+            first[s] += (z0 > 0).sum(0).to(dt)
+            first_act[s] += z0.sum(0).to(dt)
             active[s] += float((z > 0).sum(-1).to(dt).sum())
             norms = (P["gq"] if s == "q" else P["dk"]).norm(dim=1)  # [heads, N]
             w = (P["h" + s][:, sl].abs() * norms).flatten(0, 2)  # [rows, N]
@@ -112,6 +118,8 @@ def measure(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: 
         n += B
     out = {
         "rate": {s: (fire[s] / (ntok[s] / fire[s].shape[0])).cpu() for s in "qk"},
+        "first": {s: (first[s] / n).cpu() for s in "qk"},
+        "first_act": {s: (first_act[s] / first[s].clamp_min(1)).cpu() for s in "qk"},
         "active": {s: active[s] / ntok[s] for s in "qk"},
         "carry90": {s: carry[s] / max(ntok[s] - silent[s], 1) for s in "qk"},
         "silent": {s: silent[s] / ntok[s] for s in "qk"},
@@ -158,6 +166,11 @@ def top_contexts(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], s
             for bi, d in enumerate(docs):
                 best[p].append((float(v[bi]), d, int(pos[bi]) + skip))
     return {p: sorted(v, reverse=True)[:5] for p, v in best.items()}
+
+
+def first_token(m: dict, s: str) -> torch.Tensor:
+    """Neurons silent past ``skip`` that fire at the first position in nine documents of ten or more."""
+    return (m["rate"][s] <= LIVE) & (m["first"][s] >= 0.9)
 
 
 def name_neuron(s: str, h: int, a: int, HD: int) -> str:
@@ -218,11 +231,13 @@ def main() -> None:
         "## Sparsity",
         "",
         f"Per side and head: neurons firing per token (of {N}), the neurons carrying 90% of a token's written mass (over "
-        "tokens where any fires), the share of tokens where none fires (silent), the mean rate, the dead share, and the "
-        "share of the side's neuron work in its top 3% of neurons.",
+        "tokens where any fires), the share of tokens where none fires (silent), the mean rate, the dead share, "
+        "first-token neurons per head (silent past `skip`, firing at the first position: not counted as dead), and the "
+        "share of the side's neuron work in its top 3% of neurons; then dense neurons (rate over 50%) as a share of live "
+        "ones and the share of the side's work they carry. Rates and work count positions past `skip`.",
         "",
-        "| run | layer | side | firing per token | carry 90% | silent | mean rate | dead | work in top 3% |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+        "| run | layer | side | firing per token | carry 90% | silent | mean rate | dead | first-token per head | work in top 3% | dense / live | dense work |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     summary = {}
     for name in args.runs:
@@ -239,13 +254,16 @@ def main() -> None:
                     "carry90": m["carry90"][s],
                     "silent": m["silent"][s],
                     "rate": float(r.mean()),
-                    "dead": float((r <= LIVE).double().mean()),
+                    "dead": float(((m["rate"][s] <= LIVE) & ~first_token(m, s)).double().mean()),
+                    "first_token": float(first_token(m, s).double().sum(-1).mean()),
+                    "dense": float((m["rate"][s] > 0.5).double().sum() / (m["rate"][s] > LIVE).double().sum().clamp_min(1)),
+                    "dense_work": float(m["nwork"][s][m["rate"][s] > 0.5].sum() / m["nwork"][s].sum().clamp_min(1e-12)),
                     "work_top3": top,
                 }
                 summary[name][str(l)][s] = row
                 lines.append(
                     f"| `{name}` | L{l} | {s} | {row['active']:.1f} | {row['carry90']:.1f} | {row['silent']:.3f} | {row['rate']:.3f} | "
-                    f"{row['dead']:.3f} | {top:.3f} |"
+                    f"{row['dead']:.3f} | {row['first_token']:.1f} | {top:.3f} | {row['dense']:.2f} | {row['dense_work']:.2f} |"
                 )
 
     lines += [
@@ -284,6 +302,7 @@ def main() -> None:
         for l in L:
             layer, m, d = layers[l], res[name]["m"][l], res[name]["d"][l]
             G = layer.spec.gqa_groups
+            ft = {s: first_token(m, s) for s in "qk"}
             P = m["pair"]  # [H, N, N]
             tot = float(P.sum())
             flat = P.flatten().argsort(descending=True)[: args.pairs].tolist()
@@ -292,8 +311,13 @@ def main() -> None:
                 h, rest = divmod(f, N * N)
                 a, b = divmod(rest, N)
                 chosen.append((h, a, b, float(P[h, a, b]) / tot))
-            picks = sorted({("q", h, a) for h, a, _, _ in chosen} | {("k", h // G, b) for h, _, b, _ in chosen})
+            picks = sorted({("q", h, a) for h, a, _, _ in chosen if not ft["q"][h, a]} | {("k", h // G, b) for h, _, b, _ in chosen if not ft["k"][h // G, b]})
             tops = top_contexts(layer, cache, l, idx, res[name]["skip"], picks, device)
+            def cards(s, hh, nn):
+                if ft[s][hh, nn]:
+                    return [f"  - first-token neuron: fires at position 0 only, mean activation {float(m['first_act'][s][hh, nn]):.2f}"]
+                return [f"  - `{v:+.2f}` {ctx(tok, cache.docs[dd], pos)}" for v, dd, pos in tops[(s, hh, nn)]]
+
             for h, a, b, share in chosen:
                 g = h // G
                 lines += [
@@ -303,9 +327,9 @@ def main() -> None:
                     f"cos to start q {float(d['q']['to_start'][h, a]):.2f}, k {float(d['k']['to_start'][g, b]):.2f}",
                     "",
                     "- **query**",
-                    *[f"  - `{v:+.2f}` {ctx(tok, cache.docs[dd], pos)}" for v, dd, pos in tops[("q", h, a)]],
+                    *cards("q", h, a),
                     "- **key**",
-                    *[f"  - `{v:+.2f}` {ctx(tok, cache.docs[dd], pos)}" for v, dd, pos in tops[("k", g, b)]],
+                    *cards("k", g, b),
                     "",
                 ]
 
