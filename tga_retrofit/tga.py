@@ -27,6 +27,10 @@ coordinates exactly, since ``silu(u) − silu(−u) = relu(u) − relu(−u) = u
 
 Thresholds (``thresh=True``, split only): every pole gets a learned threshold ``θ``, zero at init, and
 fires on ``act(u − θ)``; a firing-rate penalty (``pole_rate``) is what moves them.
+
+Learned decoder (``decoder=True``, split only): each head's ``2·HD`` poles write learned directions,
+``q_pre = D [act(+); act(−)]``, with ``D`` a ``[HD, 2·HD]`` matrix per head (``[I | −I]`` at init, so
+the start is still the split), in place of the fixed ``act(+) − act(−)``.
 """
 
 from __future__ import annotations
@@ -128,18 +132,20 @@ class TGALayer(nn.Module):
         split: bool = False,
         act: str = "silu",
         thresh: bool = False,
+        decoder: bool = False,
     ):
         super().__init__()
         if act not in ACTS:
             raise ValueError(f"act must be one of {sorted(ACTS)}, got {act!r}")
-        if thresh and not split:
-            raise ValueError("thresholds need the pole split")
+        if (thresh or decoder) and not split:
+            raise ValueError("thresholds and the learned decoder need the pole split")
         self.spec = spec
         self.pin_eps = float(pin_eps)
         self.norm_eps = float(norm_eps if norm_eps is not None else spec.q_norm_eps)
         self.split = bool(split)
         self.act = act
         self.thresh = bool(thresh)
+        self.decoder = bool(decoder)
         self.frozen = False
 
         hq, hkv, hd, d = spec.q_heads, spec.kv_heads, spec.head_dim, spec.d_model
@@ -165,6 +171,11 @@ class TGALayer(nn.Module):
             self.register_buffer("pin_mean_neg", torch.zeros(hkv, hd, dtype=torch.float32))
             self.register_buffer("pin_var_neg", torch.ones(hkv, hd, dtype=torch.float32))
             self.register_buffer("k_bias_neg_frozen", None)
+        if self.decoder:
+            eye = torch.eye(hd, dtype=torch.float32)
+            start = torch.cat([eye, -eye], dim=1)
+            self.q_dec = nn.ParameterList([nn.Parameter(start.clone()) for _ in range(hq)])
+            self.k_dec = nn.ParameterList([nn.Parameter(start.clone()) for _ in range(hkv)])
         if self.thresh:
             for sfx in ("", "_neg"):
                 self.register_parameter(f"q_thresh{sfx}", nn.Parameter(torch.zeros(hq, hd, dtype=torch.float32)))
@@ -180,6 +191,8 @@ class TGALayer(nn.Module):
         out = [self.q_proj, self.k_proj]
         if self.split:
             out += [self.q_proj_neg, self.k_proj_neg]
+        if self.decoder:
+            out += list(self.q_dec) + list(self.k_dec)
         return out
 
     def biases(self) -> list[nn.Parameter]:
@@ -196,8 +209,9 @@ class TGALayer(nn.Module):
         split: bool = False,
         act: str = "silu",
         thresh: bool = False,
+        decoder: bool = False,
     ) -> TGALayer:
-        layer = cls(spec, split=split, act=act, thresh=thresh)
+        layer = cls(spec, split=split, act=act, thresh=thresh, decoder=decoder)
         Wq_init, Wk_init, bq_init = absorb_ica_weights(spec, teacher_w, bases_per_kv)
         with torch.no_grad():
             layer.q_proj.copy_(Wq_init)
@@ -326,7 +340,28 @@ class TGALayer(nn.Module):
         q, k = self.qk_from_poles(p)
         return (q, k, p["k+"]) if return_z else (q, k)
 
+    def decoders(self) -> tuple[Tensor, Tensor]:
+        """Each head's decoder, ``[H, HD, 2HD]`` and ``[KV, HD, 2HD]`` in FP32 (``[I | −I]`` when fixed)."""
+        sp = self.spec
+        if self.decoder:
+            return torch.stack(list(self.q_dec)).float(), torch.stack(list(self.k_dec)).float()
+        eye = torch.eye(sp.head_dim, device=self.q_proj.device)
+        start = torch.cat([eye, -eye], dim=1)
+        return start.expand(sp.q_heads, -1, -1), start.expand(sp.kv_heads, -1, -1)
+
+    def neurons(self, p: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+        """The split's poles as neurons, ``[B, T, heads, 2HD]`` activations: ``+`` poles, then ``−`` poles."""
+        act = ACTS[self.act]
+        return torch.cat([act(p["q+"]), act(p["q-"])], dim=-1), torch.cat([act(p["k+"]), act(p["k-"])], dim=-1)
+
     def qk_from_poles(self, p: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+        if self.decoder:
+            zq, zk = self.neurons(p)
+            dq, dk = self.decoders()
+            qa = torch.einsum("bthn,hdn->bthd", zq, dq)
+            ka = torch.einsum("bthn,hdn->bthd", zk, dk)
+            q = (rms_normalize(qa, self.norm_eps) * self.q_gain).transpose(1, 2)
+            return q, rms_normalize(ka, self.norm_eps).transpose(1, 2)
         act = ACTS[self.act]
         qa = act(p["q+"])
         ka = act(p["k+"])
@@ -377,7 +412,9 @@ class TGALayer(nn.Module):
     def freeze(self) -> TGALayer:
         """Return a frozen copy with key pinning stats folded into ``(k_proj, k_bias_frozen)``."""
         sp = self.spec
-        out = TGALayer(sp, pin_eps=self.pin_eps, norm_eps=self.norm_eps, split=self.split, act=self.act, thresh=self.thresh)
+        out = TGALayer(
+            sp, pin_eps=self.pin_eps, norm_eps=self.norm_eps, split=self.split, act=self.act, thresh=self.thresh, decoder=self.decoder
+        )
         out = out.to(self.q_proj.device)
         out.q_proj.copy_(self.q_proj.float())
         out.q_gain.copy_(self.q_gain.float())
@@ -399,6 +436,9 @@ class TGALayer(nn.Module):
             out.k_bias_neg_frozen = bk.clone()
         for t_out, t_in in zip(out.thresholds(), self.thresholds()):
             t_out.copy_(t_in.float())
+        if self.decoder:
+            for d_out, d_in in zip(list(out.q_dec) + list(out.k_dec), list(self.q_dec) + list(self.k_dec)):
+                d_out.copy_(d_in.float())
         out.frozen = True
         out.eval()
         return out
@@ -424,7 +464,11 @@ class TGALayer(nn.Module):
             "split": self.split,
             "act": self.act,
             "thresh": self.thresh,
+            "decoder": self.decoder,
         }
+        if self.decoder:
+            dq, dk = self.decoders()
+            state.update({"q_dec": cpu(dq), "k_dec": cpu(dk)})
         if self.thresh:
             state.update({n: cpu(getattr(self, n)) for n in ("q_thresh", "k_thresh", "q_thresh_neg", "k_thresh_neg")})
         if self.split:
@@ -451,6 +495,7 @@ class TGALayer(nn.Module):
             split=split,
             act=str(state.get("act", "silu")),
             thresh=bool(state.get("thresh", False)),
+            decoder=bool(state.get("decoder", False)),
         )
         with torch.no_grad():
             layer.q_gain.copy_(state["q_gain"].float())
@@ -468,5 +513,9 @@ class TGALayer(nn.Module):
                     getattr(layer, f"k_proj{sfx}").copy_(state[f"k_proj{sfx}"].float())
             for n in ("q_thresh", "k_thresh", "q_thresh_neg", "k_thresh_neg") if layer.thresh else ():
                 getattr(layer, n).copy_(state[n].float())
+            if layer.decoder:
+                for side in ("q", "k"):
+                    for d_out, d_in in zip(getattr(layer, f"{side}_dec"), state[f"{side}_dec"]):
+                        d_out.copy_(d_in.float())
             layer.frozen = frozen
         return layer

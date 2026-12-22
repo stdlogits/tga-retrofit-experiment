@@ -232,8 +232,8 @@ def _layer_step_cuda(
             sp.q_norm_eps,
             sp.k_norm_eps,
         )
-    if student.thresh:
-        raise NotImplementedError("Pole thresholds and the rate penalty run on the eager path only")
+    if student.thresh or student.decoder:
+        raise NotImplementedError("Pole thresholds, the rate penalty and the learned decoder run on the eager path only")
     if student.split:
         qs, ks = _compiled_student_qk_split(
             x,
@@ -541,6 +541,7 @@ def distill(
     split: bool = False,
     act: str = "silu",
     rate_lambda: float = 0.0,
+    decoder: bool = False,
     log=print,
 ) -> Path:
     """Stages 2 + 3: absorb ICA into NoPE canonical TGA layers and locally distill."""
@@ -550,18 +551,18 @@ def distill(
     effective_ref = steps if ref_steps is None else ref_steps
     warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=effective_ref)
     thresh = rate_lambda > 0
-    if thresh and not split:
-        raise ValueError("The firing-rate penalty needs the pole split")
-    variant = f"split_{act}" + (f"_rate{rate_lambda:g}" if thresh else "")
+    if (thresh or decoder) and not split:
+        raise ValueError("The firing-rate penalty and the learned decoder need the pole split")
+    variant = f"split_{act}" + ("_dec" if decoder else "") + (f"_rate{rate_lambda:g}" if thresh else "")
     name = run_name or (f"{variant}_s{steps}" if split else f"tga_s{steps}")
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
     SUMMARY.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
-    use_triton = device.type == "cuda" and triton_available() and not thresh
+    use_triton = device.type == "cuda" and triton_available() and not thresh and not decoder
     log(
-        f"=== Stage 2+3 Distill [{'pole split, ' + act + (f', rate λ={rate_lambda:g}' if thresh else '') if split else 'Canonical TGA'}]: {cache.model_id} | run={name} | "
+        f"=== Stage 2+3 Distill [{'pole split, ' + act + (', learned decoder' if decoder else '') + (f', rate λ={rate_lambda:g}' if thresh else '') if split else 'Canonical TGA'}]: {cache.model_id} | run={name} | "
         f"lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
         f"B={batch_size} dtype={compute_dtype} dev={device} triton={use_triton} ==="
     )
@@ -579,7 +580,7 @@ def distill(
         masks[l] = causal_mask(cache.seq_len, device, sliding_window=sp.sliding_window)
         ropes[l] = cache.rope_on(l, device)
         ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=compute_dtype).to(device)
-        st = TGALayer.from_teacher_and_basis(sp, cache.teacher_weights[l], bases[l], split=split, act=act, thresh=thresh).to(device)
+        st = TGALayer.from_teacher_and_basis(sp, cache.teacher_weights[l], bases[l], split=split, act=act, thresh=thresh, decoder=decoder).to(device)
         x_cal = cache.load_x(l, calib_batch, device=device)
         cal_info = st.calibrate_init(ta, x_cal, ropes[l][0], ropes[l][1], masks[l], cache.skip)
         teachers[l] = ta
@@ -816,6 +817,7 @@ def distill(
         "split": split,
         "act": act,
         "rate_lambda": rate_lambda,
+        "decoder": decoder,
         "rate_tau": RATE_TAU,
     }
     metrics = {
@@ -862,6 +864,7 @@ def _format_distill_report(m: dict, att_layers: list[int]) -> str:
         (
             (
                 f"Pole-split TGA (`{cfg['act']}(+) − {cfg['act']}(−)` on queries and pinned keys, poles tied at init"
+                + (", each head's poles writing through a learned decoder (`[I | −I]` at init)" if cfg.get("decoder") else "")
                 + (
                     f", a learned threshold per pole and a firing-rate penalty `λ={cfg['rate_lambda']:g}` (soft rate, `τ={cfg['rate_tau']:g}`)"
                     if cfg.get("rate_lambda")

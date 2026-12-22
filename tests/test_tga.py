@@ -119,10 +119,10 @@ def test_clamp_positive_q_gain():
     assert abs(layer.q_gain.max().item() - 3.0) < 1e-6
 
 
-def _split_layer(act: str, *, tied: bool, seed: int, thresh: bool = False) -> TGALayer:
+def _split_layer(act: str, *, tied: bool, seed: int, thresh: bool = False, decoder: bool = False) -> TGALayer:
     torch.manual_seed(seed)
     sp = _tiny_spec()
-    layer = TGALayer(sp, split=True, act=act, thresh=thresh)
+    layer = TGALayer(sp, split=True, act=act, thresh=thresh, decoder=decoder)
     with torch.no_grad():
         layer.q_proj.normal_(0, 0.2)
         layer.k_proj.normal_(0, 0.2)
@@ -235,3 +235,31 @@ def test_pole_rate_moves_thresholds():
     soft.backward()
     for t in layer.thresholds():
         assert (t.grad < 0).all()
+
+
+def test_decoder_starts_at_the_split():
+    """The learned decoder starts at ``[I | −I]``, where it is the fixed split exactly."""
+    fixed = _split_layer("relu", tied=False, seed=10, thresh=True)
+    learned = _split_layer("relu", tied=False, seed=10, thresh=True, decoder=True)
+    x = torch.randn(2, 18, fixed.spec.d_model)
+    mask = causal_mask(18, x.device)
+    assert (fixed.attn_logp(x, mask) - learned.attn_logp(x, mask)).abs().max().item() < 1e-6
+    sp = fixed.spec
+    assert all(d.shape == (sp.head_dim, 2 * sp.head_dim) for d in learned.matrices()[4:])
+    assert len(learned.matrices()) == 4 + sp.q_heads + sp.kv_heads
+
+
+def test_decoder_freeze_and_roundtrip():
+    layer = _split_layer("relu", tied=False, seed=11, thresh=True, decoder=True)
+    with torch.no_grad():
+        for d in list(layer.q_dec) + list(layer.k_dec):
+            d.add_(0.3 * torch.randn_like(d))
+    sp = layer.spec
+    x = torch.randn(2, 20, sp.d_model)
+    mask = causal_mask(20, x.device)
+    lp0 = layer.attn_logp(x, mask)
+    lp1 = layer.freeze().attn_logp(x, mask)
+    assert (lp0 - lp1).abs().max().item() < 1e-5
+    restored = TGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=True).eval()
+    assert restored.decoder
+    assert (lp1 - restored.attn_logp(x, mask)).abs().max().item() < 1e-6

@@ -70,6 +70,9 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
         default=0.0,
         help="With --split: a learned threshold per pole and this weight on the poles' soft firing rate",
     )
+    p.add_argument(
+        "--decoder", action="store_true", help="With --split: each head's poles write through a learned decoder, [I | -I] at init"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -174,6 +177,7 @@ def main(argv: list[str] | None = None) -> None:
             split=args.split,
             act=args.act,
             rate_lambda=args.rate_lambda,
+            decoder=args.decoder,
         )
         return
 
@@ -222,6 +226,7 @@ def main(argv: list[str] | None = None) -> None:
             split=args.split,
             act=args.act,
             rate_lambda=args.rate_lambda,
+            decoder=args.decoder,
         )
         interpret_checkpoint(
             ckpt_path,
