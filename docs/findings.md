@@ -862,3 +862,56 @@ for both decoders in `data/summary/neurons_olmicro-810m-base_dec.md`.*
 
    Limits: one model, one seed per λ and decoder, 4k steps, §12's smooth rate surrogate, counts over 32 documents, and no
    blind rating.
+
+## 14. A rate hinge on the pole split
+
+*§12's fixed-decoder ReLU split with the penalty replaced by a hinge on each pole's own rate: λ times the mean over
+poles of `relu(r_n − .07)`, `r_n` the pole's soft rate over the batch (§12's surrogate, `τ = .25`), so a pole firing on
+7% of tokens or fewer feels nothing and nothing rewards a pole for dying. Above the target the hinge's gradient is §12's,
+so λ sets how hard it caps. λ ∈ {1, 3, 10, 30}, otherwise §12's recipe; read with §13's neuron analysis (a pole is a
+neuron; 32 held-out documents). Code on the `pole-split` branch (`--rate-target`, `analysis/pole_split/neurons.py --tag
+hinge --sparse 3`); tables, pair cards and cards for the sparse neurons doing the most work in
+`data/summary/neurons_olmicro-810m-base_hinge.md`.*
+
+| λ | penalty | neurons firing per token, q; k (of 256) | layer KL | e2e KL (Δloss) | dead | median live rate | work in neurons ≤ 10% |
+|---|---|---|---:|---:|---|---:|---:|
+| 1 | §12 | 37–43; 37–43 | .110 | .0087 (+.0094) | .37–.55 | .22–.34 | .01–.07 |
+| 1 | hinge | 37–43; 47–53 | **.105** | **.0072 (+.0084)** | ≤ .05 | .06 | .06–.20 |
+| 3 | §12 | 17–20; 18–19 | .244 | .0190 (+.0195) | .56–.71 | .04–.19 | .04–.13 |
+| 3 | hinge | 20–23; 26–27 | .222 | .0154 (+.0162) | ≤ .05 | .05–.06 | .23–.42 |
+| 10 | hinge | 13–14; 17–18 | .359 | .0250 (+.0261) | ≤ .08 | .05–.06 | .48–.74 |
+| 30 | hinge | 11–12; 15 | .447 | .0303 (+.0309) | q .07–.17, k ≤ .002 | .05–.06 | .61–.86 |
+
+1. **Nothing dies, and the rates pile up under the cap.** The dead share falls from §12's .37–.71 to under .08 (but
+   queries at λ = 30), and the live neurons' median rate sits at .05–.06 from λ = 1; from λ = 10 the 90th percentile is
+   .06–.08 too.
+2. **The work moves into sparse neurons.** Neurons firing on 10% of tokens or fewer carry 4–13% of the work under §12's
+   penalty at λ = 3 and 61–86% under the hinge at λ = 30.
+3. **A dense skeleton holds out.** About 1% of query neurons still fire on every token at λ = 30, paying the hinge, and
+   carry 15–39% of the query side's work; the key side keeps almost none (0–6%). The pairs with the most work are these
+   query neurons onto key neurons that also pay, firing on 9–58% of tokens, and they are the same channels as §12's top
+   pairs (L4 Q12 c47 and Q3 c105, L9 Q13 c58, L14 Q3 c23).
+4. **Capping costs fidelity at matched sparsity.** At λ ≤ 3 the hinge sits on about §12's frontier, a little ahead at
+   λ = 1. From λ = 10 it runs about .1 of layer KL behind §12 at a similar count of neurons firing per token (.359 at
+   13–18 against .244 at 17–20). With a fixed decoder each axis has two writers, so a coordinate the teacher uses on
+   most tokens can't be spread over capped neurons: it stays dense and pays, or its dense part is lost. A learned
+   decoder (§13) could let several capped neurons write one direction; §13 ran it under §12's penalty, which left
+   dense neurons free, so the combination with the hinge is untested.
+5. **The sparse neurons read cleanly, and the cap selects common structure.** The capped neurons doing the most work at
+   λ = 30 are each one feature by eye:
+   - mid-sentence " the" (L4 q+41 of Q8: "and⟪ the⟫ firewall", "about⟪ the⟫ red");
+   - commas (L4 q+81 of Q8);
+   - clause and paragraph ends (L4 q+73 of Q8, L9 q+96 of Q2);
+   - "The" opening a sentence after a break (L4 k+96 of KV4);
+   - the digits and separators of dates and citations (L4 k−105 of KV1: "July 7⟪,⟫", "13(⟪3⟫)");
+   - a space before a number (L14 q+111 of Q2);
+   - the token that ends a line (L14 q+34 of Q15: "Postal⟪ Address⟫⏎");
+   - paragraph breaks (L14 k+79 of KV5).
+
+   Each carries 0.1–0.9% of its side's work. §12's sparse neurons at λ = 3 read cleanly too but lean orthographic (a
+   word piece's first letter: "⟪ s⟫uggestions", "⟪ s⟫ours"; "⟪C⟫ere", "⟪ C⟫17"), as befits leftovers next to a dense
+   code. Under the hinge the common features, those whose own rate is under the cap, get neurons of their own.
+
+   Limits: one model, one seed per λ, 4k steps, a smooth surrogate for the rate (the cap is on the soft rate, so hard
+   rates sit a little under it), counts over 32 documents, card reads by one reader from 18 cards a run, and no blind
+   rating.
