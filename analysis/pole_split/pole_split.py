@@ -27,9 +27,10 @@ from transformers import AutoTokenizer
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from tga_retrofit.adapter import AttnSpec, causal_mask, default_device  # noqa: E402
+from tga_retrofit.adapter import AttnSpec, TeacherAttention, causal_mask, default_device  # noqa: E402
 from tga_retrofit.cache import TeacherCache  # noqa: E402
 from tga_retrofit.paths import SUMMARY, cache_dir, model_stem, run_dir  # noqa: E402
+from tga_retrofit.distill import kl_rows  # noqa: E402
 from tga_retrofit.tga import ACTS, TGALayer  # noqa: E402
 
 PAIRS = ("++", "+-", "-+", "--")
@@ -65,6 +66,34 @@ def pole_parts(layer: TGALayer, x: torch.Tensor):
     T = x.shape[1]
     A = layer.attn_logp(x, causal_mask(T, x.device, sliding_window=layer.spec.sliding_window)).exp()
     return pre, qs, ks, A
+
+
+@torch.no_grad()
+def lobes(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: int, device, bs: int = 4) -> dict:
+    """What SiLU's negative lobe carries: each side's share of its poles' |act| mass from pre-activations at or below
+    the threshold, and the layer's attention KL with its own act and with ReLU in its place (the lobes cut)."""
+    teacher = TeacherAttention(layer.spec, cache.teacher_weights[l], compute_dtype=torch.float32).to(device)
+    cos, sin = cache.rope_on(l, device)
+    act = ACTS[layer.act]
+    kl = {"own": 0.0, "relu": 0.0}
+    mass: dict[str, list[float]] = {}
+    for b0 in range(0, len(idx), bs):
+        x = cache.load_x(l, idx[b0 : b0 + bs], device=device).float()
+        mask = causal_mask(x.shape[1], device, sliding_window=layer.spec.sliding_window)
+        lp_t, _, _ = teacher.attn_logp(x, cos, sin, mask)
+        pre = layer.poles(x)
+        for side, u in pre.items():
+            a = act(u[:, skip:]).abs()
+            m = mass.setdefault(side, [0.0, 0.0])
+            m[0] += float(a[u[:, skip:] <= 0].sum())
+            m[1] += float(a.sum())
+        own = layer.act
+        for key in kl:
+            layer.act = own if key == "own" else "relu"
+            q, k = layer.qk_from_poles(pre)
+            kl[key] += float(kl_rows(lp_t, layer.logp(q, k, mask))[..., skip:].mean()) * x.shape[0]
+        layer.act = own
+    return {"kl_own": kl["own"] / len(idx), "kl_relu": kl["relu"] / len(idx), "lobe": {s: m[0] / max(m[1], 1e-12) for s, m in mass.items()}}
 
 
 @torch.no_grad()
@@ -187,6 +216,8 @@ def main() -> None:
             m = measure(layer, cache, l, idx, skip, device)
             if layer.split:
                 m["untie"] = untie(ckpt["layers"][l], ckpt["init_q_proj"][l], ckpt["init_k_proj"][l])
+            if layer.split and layer.act == "silu":
+                m["lobes"] = lobes(layer, cache, l, idx, skip, device)
             res[name]["m"][l] = m
             print(f"{name} L{l}: work shares {[round(float(m['work'][i].sum() / m['work'].sum()), 3) for i in range(4)]}")
 
@@ -303,6 +334,28 @@ def main() -> None:
         "|---|---|---|---|---:|---:|---:|",
         *live_rows,
     ]
+
+    lobe_rows = [
+        f"| `{name}` | L{l} | "
+        + " | ".join(f"{res[name]['m'][l]['lobes']['lobe'][sd]:.3f}" for sd in SIDES)
+        + f" | {res[name]['m'][l]['lobes']['kl_own']:.4f} | {res[name]['m'][l]['lobes']['kl_relu']:.4f} |"
+        for name in args.runs
+        for l in L
+        if "lobes" in res[name]["m"][l]
+    ]
+    if lobe_rows:
+        lines += [
+            "",
+            "## Negative lobes",
+            "",
+            "For SiLU poles: each side's share of its |act| mass from pre-activations at or below the threshold (the lobe, "
+            "where the pole counts as not firing), and the layer's attention KL on these documents with SiLU and with ReLU "
+            "in its place (the lobes cut, nothing retrained).",
+            "",
+            "| run | layer | lobe q+ | lobe q− | lobe k+ | lobe k− | layer KL (SiLU) | layer KL (lobes cut) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+            *lobe_rows,
+        ]
 
     summary = {
         name: {
