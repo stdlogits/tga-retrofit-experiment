@@ -810,3 +810,55 @@ fires on more than 0.1% of their tokens. SiLU poles ran at λ ∈ {.3, 1, 3} (po
 
    Limits: one model, one seed per λ, 4k steps, a smooth rate surrogate (an exact L0 with a straight-through gradient
    might differ), dead counts over 32 documents, and no blind rating.
+
+## 13. A learned decoder for the pole split
+
+*§12's ReLU split with each head's `2·HD` poles writing through a learned decoder: `q = rms_normalize(D_h [relu(u⁺ − θ⁺);
+relu(u⁻ − θ⁻)]) · q_gain`, and keys the same, with `D_h` a `[HD, 2·HD]` matrix per query head and per KV head, `[I | −I]`
+at init (so the start is still the linear split) and trained by NorMuonH with the projections. That adds 786k parameters
+a layer, 12.5% of the split's projections. Thresholds, penalty, objective and recipe are §12's, λ ∈ {0, .3, 1, 3}. With a
+learned decoder a pole is a neuron with a write direction of its own, so the analysis reads neurons: a neuron's work is
+the census's work (§10) through its own direction, and a query–key pair's is `|Σ_i ẑq_ia ⟨g ⊙ d_a, d_b⟩ (Σ_j A_ij ẑk_jb −
+mean_{j≤i} ẑk_jb)|`, the same for both decoders. 32 held-out documents; live means firing on more than 0.1% of tokens past
+`skip`. Code on the `pole-split` branch (`--decoder`, `analysis/pole_split/neurons.py --tag dec`); tables and pair cards
+for both decoders in `data/summary/neurons_olmicro-810m-base_dec.md`.*
+
+| λ | decoder | neurons firing per token (of 256) | layer KL | e2e KL (Δloss) | dead | dense (> 50%) / live, q; k |
+|---|---|---:|---:|---:|---:|---|
+| 0 | fixed | 125–130 | .0053 | .0005 (+.0005) | ≤ .005 | — |
+| 0 | learned | 125–129 | **.0030** | **.0004 (+.0007)** | ≤ .008 | — |
+| .3 | fixed | 77–93 | .024 | .0020 (+.0019) | .10–.26 | .25–.30; .30–.33 |
+| .3 | learned | 69–88 | .026 | .0019 (+.0022) | .09–.25 | .21–.24; .33–.38 |
+| 1 | fixed | 37–43 | .110 | .0087 (+.0094) | .37–.55 | .13–.19; .13–.19 |
+| 1 | learned | 34–40 | .111 | .0084 (+.0090) | .23–.49 | .07–.13; .13–.17 |
+| 3 | fixed | 17–20 | .244 | .0190 (+.0195) | .56–.71 | .10–.15; .08–.12 |
+| 3 | learned | 15–17 | .238 | .0184 (+.0197) | .40–.64 | .04–.06; .05–.06 |
+
+1. **The frontier barely moves.** At each λ the learned decoder matches the fixed one's fidelity with about 10% fewer
+   neurons firing per token. Unpenalized, its extra parameters nearly halve the layer KL (.0030 against .0053).
+2. **The poles untie only when sparsity forces it.** The decoder columns rotate off their axes as λ grows (median cos
+   to the start .83–.87 at λ = 0, .62–.77 at 1, .46–.55 at 3). Up to λ = 1 the encoder rows of a channel's two live poles
+   stay mirror images (cos .87–.97, pre-activation correlation −.79 to −.98), as under the fixed decoder (§12, point 2).
+   At λ = 3 both sides untie: encoder rows at cos .27–.48 and correlation −.24 to −.48, decoder columns at mirror cos
+   .30–.43 (L14's queries stay paired, .90 and .60). The fixed decoder held them at .80–.93. So at λ = 3 the two poles of
+   an axis read and write different things.
+3. **Fewer dead neurons and fewer dense ones,** while the dense few still carry the bulk. At λ ≥ 1 the dead share falls
+   by .1–.15 in L4 and L9 (less in L14), and at λ = 3 the share of live neurons firing on more than half of tokens halves.
+   Those dense neurons, about 5% of the live ones, still carry 33–48% of the query side's work and 26–28% of the key
+   side's at λ = 3 (41–61% and 35–38% under the fixed decoder). The pairs with the most work mostly start from a query
+   neuron firing on 90–100% of tokens, under both decoders.
+4. **The sink gets neurons of its own.** The rate counts positions past `skip`, so a key neuron firing only at the first
+   position costs nothing, and the learned decoder lets several such neurons share the sink's direction: 1–8 per KV
+   head at λ = 3 (activation 1.6–2.1 there; 0–1.5 per head under the fixed decoder). In L9 the pairs with the most work
+   are dense query neurons onto these, under both decoders (3.7% of the layer's pair work for one pair at λ = 3, fixed).
+5. **Directions are shared only modestly.** A neuron's nearest other write direction in its head sits at median |cos|
+   .24–.34 at λ ≥ 1 (90th percentile .36–.52). The neurons leave their axes but don't crowd onto shared directions, so
+   at a 2× fan-out, under this penalty and objective, the code stays close to one neuron per direction.
+6. **The cards read like the fixed decoder's.** Selective key neurons read cleanly and the queries pair with them
+   sensibly: verbs onto the verb after "to" (L4 q+18 → k+18 at λ = 1: "who are⟪ developing⟫" onto "needed to⟪ establish⟫",
+   "want to⟪ build⟫"); line ends onto paragraph breaks (L14 q+34 → k+34: "Postal⟪ Address⟫" onto "⟪⏎⏎⟫"); a split word's
+   first piece onto "The" after a break (L4 q+105 → k+105, also a top pair under the fixed decoder). Sparsity bought by
+   the learned decoder changes which neurons carry the work more than how they read.
+
+   Limits: one model, one seed per λ and decoder, 4k steps, §12's smooth rate surrogate, counts over 32 documents, and no
+   blind rating.
