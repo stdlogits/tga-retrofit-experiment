@@ -825,10 +825,10 @@ for both decoders in `data/summary/neurons_olmicro-810m-base_dec.md`.*
 
 | λ | decoder | neurons firing per token (of 256) | layer KL | e2e KL (Δloss) | dead | dense (> 50%) / live, q; k |
 |---|---|---:|---:|---:|---:|---|
-| 0 | fixed | 125–130 | .0053 | .0005 (+.0005) | ≤ .005 | — |
+| 0 | fixed | 127–130 | .0053 | .0005 (+.0005) | ≤ .005 | — |
 | 0 | learned | 125–129 | **.0030** | **.0004 (+.0007)** | ≤ .008 | — |
 | .3 | fixed | 77–93 | .024 | .0020 (+.0019) | .10–.26 | .25–.30; .30–.33 |
-| .3 | learned | 69–88 | .026 | .0019 (+.0022) | .09–.25 | .21–.24; .33–.38 |
+| .3 | learned | 69–88 | .026 | .0019 (+.0022) | .08–.25 | .21–.24; .33–.38 |
 | 1 | fixed | 37–43 | .110 | .0087 (+.0094) | .37–.55 | .13–.19; .13–.19 |
 | 1 | learned | 34–40 | .111 | .0084 (+.0090) | .23–.49 | .07–.13; .13–.17 |
 | 3 | fixed | 17–20 | .244 | .0190 (+.0195) | .56–.71 | .10–.15; .08–.12 |
@@ -843,13 +843,13 @@ for both decoders in `data/summary/neurons_olmicro-810m-base_dec.md`.*
    .30–.43 (L14's queries stay paired, .90 and .60). The fixed decoder held them at .80–.93. So at λ = 3 the two poles of
    an axis read and write different things.
 3. **Fewer dead neurons and fewer dense ones,** while the dense few still carry the bulk. At λ ≥ 1 the dead share falls
-   by .1–.15 in L4 and L9 (less in L14), and at λ = 3 the share of live neurons firing on more than half of tokens halves.
+   by .12–.20 in L4 and L9 and .06–.12 in L14, and at λ = 3 the share of live neurons firing on more than half of tokens halves.
    Those dense neurons, about 5% of the live ones, still carry 33–48% of the query side's work and 26–28% of the key
    side's at λ = 3 (41–61% and 35–38% under the fixed decoder). The pairs with the most work mostly start from a query
    neuron firing on 90–100% of tokens, under both decoders.
 4. **The sink gets neurons of its own.** The rate counts positions past `skip`, so a key neuron firing only at the first
    position costs nothing, and the learned decoder lets several such neurons share the sink's direction: 1–8 per KV
-   head at λ = 3 (activation 1.6–2.1 there; 0–1.5 per head under the fixed decoder). In L9 the pairs with the most work
+   head at λ = 3 (median activation there 1.6–2.1, up to 13; 0–1.5 per head under the fixed decoder). In L9 the pairs with the most work
    are dense query neurons onto these, under both decoders (3.7% of the layer's pair work for one pair at λ = 3, fixed).
 5. **Directions are shared only modestly.** A neuron's nearest other write direction in its head sits at median |cos|
    .24–.34 at λ ≥ 1 (90th percentile .36–.52). The neurons leave their axes but don't crowd onto shared directions, so
