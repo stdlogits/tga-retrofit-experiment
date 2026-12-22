@@ -1,0 +1,319 @@
+"""The pole split read as neurons: each head's ``2·HD`` poles with their decoder ``D`` (``[I | −I]`` when fixed,
+learned under ``--decoder``), measured the same way for both.
+
+Per run and layer, on held-out documents:
+
+- sparsity: each neuron's firing rate, the dead share, neurons firing per token, and how many neurons carry 90% of
+  what a token's query or key is written from (``|ẑ_a| · ‖d_a‖``, ``ẑ`` the activation after the side's RMS norm);
+- the decoder: each neuron's write direction against its start (``±e_c``), against its mirror partner's, and its
+  largest overlap with any other neuron's in the head (0 for the fixed decoder, whose directions are the axes);
+- work: a query neuron's ``Σ_i |ẑq_ia · (g ⊙ d_a) · (Σ_j A_ij k_j − mean_{j≤i} k_j)|``, a key neuron's likewise, and
+  each query–key pair's net work ``|Σ_i ẑq_ia · ⟨g ⊙ d_a, d_b⟩ · (Σ_j A_ij ẑk_jb − mean_{j≤i} ẑk_jb)|`` (the census's
+  work, §10, split by neuron and by pair);
+- cards for the pairs with the most work: the query neuron's and the key neuron's top contexts.
+
+Usage::
+
+    python analysis/pole_split/neurons.py --runs split_relu_rate1_s4000_ref2k split_relu_dec_rate1_s4000_ref2k --tag dec
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+
+import torch
+from transformers import AutoTokenizer
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from pole_split import ctx, load_run  # noqa: E402
+from tga_retrofit.adapter import causal_mask  # noqa: E402
+from tga_retrofit.cache import TeacherCache  # noqa: E402
+from tga_retrofit.paths import SUMMARY, cache_dir, model_stem  # noqa: E402
+from tga_retrofit.tga import TGALayer  # noqa: E402
+
+LIVE = 1e-3
+
+
+def side_parts(layer: TGALayer, x: torch.Tensor) -> dict:
+    """Neuron activations before and after each side's RMS norm, the gained decoders, q, k and attention."""
+    sp = layer.spec
+    pre = layer.poles(x)
+    zq, zk = layer.neurons(pre)  # [B, T, heads, 2HD]
+    dq, dk = layer.decoders()  # [heads, HD, 2HD]
+    gq = dq * layer.q_gain.float()[:, :, None]  # q_gain ⊙ d_a, per head
+    qa = torch.einsum("bthn,hdn->bthd", zq, dq)
+    ka = torch.einsum("bthn,hdn->bthd", zk, dk)
+    rq = torch.rsqrt(qa.pow(2).mean(-1, keepdim=True) + layer.norm_eps)
+    rk = torch.rsqrt(ka.pow(2).mean(-1, keepdim=True) + layer.norm_eps)
+    q, k = layer.qk_from_poles(pre)  # [B, H, T, HD], [B, KV, T, HD]
+    T = x.shape[1]
+    A = layer.logp(q, k, causal_mask(T, x.device, sliding_window=sp.sliding_window)).exp()
+    return {"zq": zq, "zk": zk, "hq": zq * rq, "hk": zk * rk, "gq": gq, "dk": dk, "q": q, "k": k, "A": A}
+
+
+@torch.no_grad()
+def measure(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: int, device, bs: int = 4) -> dict:
+    sp = layer.spec
+    H, KV, G, HD = sp.q_heads, sp.kv_heads, sp.gqa_groups, sp.head_dim
+    N = 2 * HD
+    dt = torch.float64
+    fire = {s: torch.zeros(H if s == "q" else KV, N, device=device, dtype=dt) for s in "qk"}
+    active = {s: 0.0 for s in "qk"}
+    carry = {s: 0.0 for s in "qk"}
+    silent = {s: 0.0 for s in "qk"}
+    nwork = {"q": torch.zeros(H, N, device=device, dtype=dt), "k": torch.zeros(KV, N, device=device, dtype=dt)}
+    pair = torch.zeros(H, N, N, device=device, dtype=dt)
+    ntok = {s: 0 for s in "qk"}
+    n = 0
+    for b0 in range(0, len(idx), bs):
+        x = cache.load_x(l, idx[b0 : b0 + bs], device=device).float()
+        P = side_parts(layer, x)
+        B, T = x.shape[:2]
+        sl = slice(skip, None)
+        for s in "qk":
+            z = P["z" + s][:, sl]  # [B, T', heads, N]
+            fire[s] += (z > 0).sum(dim=(0, 1)).to(dt)
+            active[s] += float((z > 0).sum(-1).to(dt).sum())
+            norms = (P["gq"] if s == "q" else P["dk"]).norm(dim=1)  # [heads, N]
+            w = (P["h" + s][:, sl].abs() * norms).flatten(0, 2)  # [rows, N]
+            w = w.sort(dim=-1, descending=True).values
+            tot = w.sum(-1, keepdim=True)
+            on = tot.squeeze(-1) > 1e-12
+            need = ((w.cumsum(-1) / tot.clamp_min(1e-12)) < 0.9).sum(-1).add(1)
+            carry[s] += float(need[on].to(dt).sum())
+            silent[s] += float((~on).to(dt).sum())
+            ntok[s] += z.shape[0] * z.shape[1] * z.shape[2]
+        # deviations of the attended keys from the causal mean, per query head: Σ_j A_ij v_j − mean_{j≤i} v_j
+        cnt = torch.arange(1, T + 1, device=device, dtype=torch.float32)[None, None, :, None]
+        hk = P["hk"].transpose(1, 2)  # [B, KV, T, N]
+        hk_rep = hk.repeat_interleave(G, dim=1) if G > 1 else hk
+        dz = P["A"] @ hk_rep - (hk_rep.cumsum(2) / cnt)  # [B, H, T, N]
+        k_rep = P["k"].repeat_interleave(G, dim=1) if G > 1 else P["k"]
+        dkv = P["A"] @ k_rep - (k_rep.cumsum(2) / cnt)  # [B, H, T, HD]
+        hq = P["hq"].transpose(1, 2)  # [B, H, T, N]
+        dk_rep = P["dk"].repeat_interleave(G, dim=0) if G > 1 else P["dk"]  # [H, HD, N]
+        scale = sp.scaling
+        # query neuron a: ẑq_ia · (g ⊙ d_a) · dkv_i
+        proj = torch.einsum("bhtd,hdn->bhtn", dkv, P["gq"])
+        nwork["q"] += (hq * proj * scale)[:, :, skip:].abs().sum(dim=(0, 2)).to(dt)
+        # key neuron b: (q_i · d_b) · dz_ib
+        qd = torch.einsum("bhtd,hdn->bhtn", P["q"], dk_rep)
+        kw = (qd * dz * scale)[:, :, skip:].abs().sum(dim=(0, 2)).to(dt)  # [H, N]
+        nwork["k"] += kw.view(KV, G, N).sum(1)
+        # pairs: Σ_i ẑq_ia · dz_ib, times ⟨g ⊙ d_a, d_b⟩
+        gram = torch.einsum("hda,hdb->hab", P["gq"], dk_rep)  # [H, N, N]
+        co = torch.einsum("zhta,zhtc->hac", hq[:, :, skip:], dz[:, :, skip:])
+        pair += (co * gram * scale).to(dt)
+        n += B
+    out = {
+        "rate": {s: (fire[s] / (ntok[s] / fire[s].shape[0])).cpu() for s in "qk"},
+        "active": {s: active[s] / ntok[s] for s in "qk"},
+        "carry90": {s: carry[s] / max(ntok[s] - silent[s], 1) for s in "qk"},
+        "silent": {s: silent[s] / ntok[s] for s in "qk"},
+        "nwork": {s: v.cpu() for s, v in nwork.items()},
+        "pair": pair.abs().cpu(),
+    }
+    return out
+
+
+@torch.no_grad()
+def decoder_stats(layer: TGALayer) -> dict:
+    """Each neuron's write direction against its start, its mirror partner's, and the others' in its head."""
+    sp = layer.spec
+    HD = sp.head_dim
+    out = {}
+    for s, D in zip("qk", layer.decoders()):
+        D = D.cpu()
+        Dn = D / D.norm(dim=1, keepdim=True).clamp_min(1e-12)  # [heads, HD, N]
+        eye = torch.eye(HD)
+        start = torch.cat([eye, -eye], dim=1)
+        to_start = (Dn * start).sum(1)  # [heads, N]
+        mirror = -(Dn[:, :, :HD] * Dn[:, :, HD:]).sum(1)  # [heads, HD]
+        gram = (Dn.transpose(1, 2) @ Dn).abs()  # [heads, N, N]
+        N = 2 * HD
+        mask = torch.eye(N, dtype=torch.bool)
+        mask |= torch.roll(torch.eye(N, dtype=torch.bool), HD, dims=1)
+        gram = gram.masked_fill(mask, 0.0)
+        out[s] = {"to_start": to_start, "mirror": mirror, "overlap": gram.max(-1).values}
+    return out
+
+
+@torch.no_grad()
+def top_contexts(layer: TGALayer, cache: TeacherCache, l: int, idx: list[int], skip: int, picks: list, device, bs=4):
+    """Top five documents (each at its strongest position) for each ``(side, head, neuron)`` in ``picks``."""
+    best = {p: [] for p in picks}
+    for b0 in range(0, len(idx), bs):
+        docs = idx[b0 : b0 + bs]
+        x = cache.load_x(l, docs, device=device).float()
+        zq, zk = layer.neurons(layer.poles(x))
+        for p in picks:
+            s, h, a = p
+            z = (zq if s == "q" else zk)[:, skip:, h, a]  # [B, T']
+            v, pos = z.max(dim=1)
+            for bi, d in enumerate(docs):
+                best[p].append((float(v[bi]), d, int(pos[bi]) + skip))
+    return {p: sorted(v, reverse=True)[:5] for p, v in best.items()}
+
+
+def name_neuron(s: str, h: int, a: int, HD: int) -> str:
+    return f"{s}{'+' if a < HD else '−'}{a % HD} of {'Q' if s == 'q' else 'KV'}{h}"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="allenai/olmicro-810m-base")
+    ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument("--runs", nargs="+", required=True)
+    ap.add_argument("--card-runs", nargs="*", default=None, help="Runs to draw cards for (default: every --runs)")
+    ap.add_argument("--n-docs", type=int, default=32)
+    ap.add_argument("--pairs", type=int, default=4, help="Pair cards per layer")
+    ap.add_argument("--tag", default=None)
+    args = ap.parse_args()
+
+    device = torch.device("cpu")
+    cache = TeacherCache(cache_dir(args.model, args.seq_len))
+    idx = cache.eval_indices[: args.n_docs]
+    tok = AutoTokenizer.from_pretrained(args.model)
+
+    res = {}
+    for name in args.runs:
+        ckpt, layers = load_run(args.model, name, device)
+        skip = int(ckpt["config"]["skip"])
+        res[name] = {"ckpt": ckpt, "layers": layers, "skip": skip, "m": {}, "d": {}}
+        for l, layer in layers.items():
+            res[name]["m"][l] = measure(layer, cache, l, idx, skip, device)
+            res[name]["d"][l] = decoder_stats(layer)
+            m = res[name]["m"][l]
+            print(f"{name} L{l}: active q {m['active']['q']:.1f} k {m['active']['k']:.1f}; carry90 q {m['carry90']['q']:.1f}")
+
+    L = sorted(res[args.runs[0]]["layers"])
+    HD = res[args.runs[0]]["layers"][L[0]].spec.head_dim
+    N = 2 * HD
+    lines = [
+        f"# The pole split as neurons: {args.model}",
+        "",
+        f"{len(idx)} held-out documents, {args.seq_len} tokens; {N} neurons per head (the `+` poles, then the `−`). A neuron is "
+        f"live if it fires on more than {LIVE:g} of tokens.",
+        "",
+        "## Fidelity",
+        "",
+        "| run | decoder | λ | final layer KL (frozen) | e2e KL | e2e Δloss |",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for name in args.runs:
+        cfg, mt = res[name]["ckpt"]["config"], res[name]["ckpt"]["metrics"]
+        e2e = mt.get("frozen_e2e") or {}
+        lines.append(
+            f"| `{name}` | {'learned' if cfg.get('decoder') else 'fixed'} | {cfg.get('rate_lambda', 0):g} | "
+            f"{mt['frozen_local']['mean_layer_kl']:.4f} | {e2e.get('kl', float('nan')):.4f} | {e2e.get('dloss', float('nan')):+.4f} |"
+        )
+
+    lines += [
+        "",
+        "## Sparsity",
+        "",
+        f"Per side and head: neurons firing per token (of {N}), the neurons carrying 90% of a token's written mass (over "
+        "tokens where any fires), the share of tokens where none fires (silent), the mean rate, the dead share, and the "
+        "share of the side's neuron work in its top 3% of neurons.",
+        "",
+        "| run | layer | side | firing per token | carry 90% | silent | mean rate | dead | work in top 3% |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    summary = {}
+    for name in args.runs:
+        summary[name] = {}
+        for l in L:
+            m = res[name]["m"][l]
+            summary[name][str(l)] = {}
+            for s in "qk":
+                r = m["rate"][s].flatten()
+                w = m["nwork"][s].flatten().sort(descending=True).values
+                top = float(w[: max(1, round(0.03 * w.numel()))].sum() / w.sum().clamp_min(1e-12))
+                row = {
+                    "active": m["active"][s],
+                    "carry90": m["carry90"][s],
+                    "silent": m["silent"][s],
+                    "rate": float(r.mean()),
+                    "dead": float((r <= LIVE).double().mean()),
+                    "work_top3": top,
+                }
+                summary[name][str(l)][s] = row
+                lines.append(
+                    f"| `{name}` | L{l} | {s} | {row['active']:.1f} | {row['carry90']:.1f} | {row['silent']:.3f} | {row['rate']:.3f} | "
+                    f"{row['dead']:.3f} | {top:.3f} |"
+                )
+
+    lines += [
+        "",
+        "## The decoder",
+        "",
+        "Over live neurons: cos of each write direction to its start (`±e_c`); the mirror cos of a channel's two neurons "
+        "(1 at the start) where both live; and each neuron's largest |cos| with another neuron's direction in its head, "
+        "apart from its mirror partner (0 for the fixed decoder). Medians, with the 90th percentile of the overlap.",
+        "",
+        "| run | layer | side | cos to start | mirror cos (both live) | overlap med (p90) |",
+        "|---|---|---|---:|---:|---:|",
+    ]
+    for name in args.runs:
+        for l in L:
+            m, d = res[name]["m"][l], res[name]["d"][l]
+            for s in "qk":
+                live = m["rate"][s] > LIVE  # [heads, N]
+                both = live[:, :HD] & live[:, HD:]
+                ts, mi, ov = d[s]["to_start"][live], d[s]["mirror"][both], d[s]["overlap"][live]
+                med = lambda t: f"{float(t.median()):.2f}" if t.numel() else "—"  # noqa: E731
+                p90 = f"{float(ov.quantile(0.9)):.2f}" if ov.numel() else "—"
+                lines.append(f"| `{name}` | L{l} | {s} | {med(ts)} | {med(mi)} | {med(ov)} ({p90}) |")
+                summary[name][str(l)][s].update(
+                    {"to_start": float(ts.median()) if ts.numel() else None, "overlap": float(ov.median()) if ov.numel() else None}
+                )
+
+    for name in args.runs if args.card_runs is None else args.card_runs:
+        lines += ["", f"## Pair cards: `{name}`", ""]
+        lines += [
+            "The query–key pairs with the most net work in each layer: the query neuron's top contexts, then the key "
+            "neuron's. `±c` names the axis a neuron started on.",
+            "",
+        ]
+        layers = res[name]["layers"]
+        for l in L:
+            layer, m, d = layers[l], res[name]["m"][l], res[name]["d"][l]
+            G = layer.spec.gqa_groups
+            P = m["pair"]  # [H, N, N]
+            tot = float(P.sum())
+            flat = P.flatten().argsort(descending=True)[: args.pairs].tolist()
+            chosen = []
+            for f in flat:
+                h, rest = divmod(f, N * N)
+                a, b = divmod(rest, N)
+                chosen.append((h, a, b, float(P[h, a, b]) / tot))
+            picks = sorted({("q", h, a) for h, a, _, _ in chosen} | {("k", h // G, b) for h, _, b, _ in chosen})
+            tops = top_contexts(layer, cache, l, idx, res[name]["skip"], picks, device)
+            for h, a, b, share in chosen:
+                g = h // G
+                lines += [
+                    f"### L{l}: {name_neuron('q', h, a, HD)} → {name_neuron('k', g, b, HD)}: {100 * share:.1f}% of the layer's pair work",
+                    "",
+                    f"rates q {float(m['rate']['q'][h, a]):.3f}, k {float(m['rate']['k'][g, b]):.3f}; "
+                    f"cos to start q {float(d['q']['to_start'][h, a]):.2f}, k {float(d['k']['to_start'][g, b]):.2f}",
+                    "",
+                    "- **query**",
+                    *[f"  - `{v:+.2f}` {ctx(tok, cache.docs[dd], pos)}" for v, dd, pos in tops[("q", h, a)]],
+                    "- **key**",
+                    *[f"  - `{v:+.2f}` {ctx(tok, cache.docs[dd], pos)}" for v, dd, pos in tops[("k", g, b)]],
+                    "",
+                ]
+
+    stem = model_stem(args.model) + (f"_{args.tag}" if args.tag else "")
+    (SUMMARY / f"neurons_{stem}.md").write_text("\n".join(lines) + "\n")
+    (SUMMARY / f"neurons_{stem}.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"wrote {SUMMARY / f'neurons_{stem}.md'}")
+
+
+if __name__ == "__main__":
+    main()
