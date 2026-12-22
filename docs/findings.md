@@ -941,12 +941,13 @@ At λ = 1 the two decoders match (layer KL .102 learned, .105 fixed).
 1. **The learned decoder tiles what the cap would otherwise keep dense.** Under the fixed decoder each head's constant
    query part is written by one always-on neuron. Under the learned decoder at λ ≥ 10 it is written by 9–30 neurons,
    each at the cap (7%), which together fire on 48–87% of tokens. The keys do the same at λ = 30 (13–23 writers, 57–75%
-   together). Under the fixed decoder the keys' constant part vanishes instead (≤ .03 of the write at λ ≥ 10).
+   together). Under the fixed decoder the keys' constant part vanishes instead (≤ .03 of the write at λ = 30, and in L4 and L9 at
+   λ = 10).
 2. **Tiling buys back part of the cap's cost.** The layer KL falls by .05 at λ = 10 and .10 at λ = 30, and the e2e KL by
    .002–.004. At λ = 3 the hinge with a learned decoder edges out §12 at about the same count of query neurons per
    token, though with more key neurons. From λ = 10 there is no §12 run at the same count to set against it.
 3. **No neuron is dense at λ = 30.** The busiest neuron in a layer fires on 7–10% of tokens, neurons firing on 10% or
-   fewer do 92–100% of the work, and 8–20% of live neurons have a sibling within cos .5 (2–6% under §12's penalty).
+   fewer do 92–100% of the work, and 8–20% of live neurons have a sibling within cos .5 (2–6% with the learned decoder under §12's penalty, §13).
    The decoder columns move far from their start (median cos .26–.32) and from their mirror partners (.09–.14).
 4. **The pairs with the most work are sparse on both sides, and the work spreads thin.** The top pair carries 0.1–0.2% of
    its layer's pair work, against 1.3–4.3% under the fixed decoder, where the dense query neurons hold the top pairs.
