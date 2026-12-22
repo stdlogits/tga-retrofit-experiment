@@ -922,9 +922,9 @@ hinge --sparse 3`); tables, pair cards and cards for the sparse neurons doing th
 10, 30}, otherwise §12's recipe. Read with the neuron analysis as in §13 and §14, plus two measures of shared directions.
 A signed axis's writers are the neurons writing within cos .5 of `±e_c`. Each head's constant part is the mean pre-norm
 write over tokens: its share of the write's mean square, the live neurons writing within cos .5 of it, and the rate at
-which any of them fires (16 documents). Code on the `pole-split` branch (`--decoder --rate-target`,
-`analysis/pole_split/neurons.py --tag dec_hinge --sparse 3`); tables and cards in
-`data/summary/neurons_olmicro-810m-base_dec_hinge.md`.*
+which any of them fires (16 documents). SiLU poles ran at the same λ (point 5). Code on the `pole-split` branch
+(`--decoder --rate-target`, `analysis/pole_split/neurons.py --tag dec_hinge --sparse 3`, `--tag silu_dec_hinge`); tables
+and cards in `data/summary/neurons_olmicro-810m-base_dec_hinge.md` and `_silu_dec_hinge.md`.*
 
 | λ | decoder | neurons firing per token, q; k | layer KL | e2e KL (Δloss) | busiest neuron's rate | work in neurons ≤ 10% | constant query part: share; writers; busiest writer |
 |---|---|---|---:|---:|---:|---:|---|
@@ -962,7 +962,26 @@ At λ = 1 the two decoders match (layer KL .102 learned, .105 fixed).
    - paragraph and quote openings onto " the" (L14 q+21 → k+21).
 
    Two of L9's top four pairs are a sparse query neuron onto a first-token key neuron (§13, point 4).
+5. **SiLU poles dodge the cap through the negative lobe, as under §12's penalty (§12, point 6).** The hinge counts
+   firing as `u > θ` too, and the learned decoder sits before the norm, so neither closes the route:
+
+   | λ (SiLU) | hard rate q+ / k+ / q− / k− | layer KL | e2e KL (Δloss) | lobe share of each side's \|act\| | layer KL, lobes cut |
+   |---|---|---:|---:|---:|---:|
+   | 1 | .034 / .115 / .032 / .097 | .023 | .0014 (+.0015) | .73–.99 | 1.38–2.17 |
+   | 3 | .026 / .045 / .026 / .035 | .039 | .0021 (+.0017) | .91–.99 | 1.80–2.56 |
+   | 10 | .020 / .020 / .019 / .017 | .039 | .0027 (+.0020) | .98–.99 | 2.18–3.05 |
+   | 30 | .005 / .010 / .004 / .007 | .019 | .0016 (+.0011) | .98–1.00 | 2.04–3.31 |
+
+   At λ = 30 a query head has 1–5 neurons above threshold on a token and a key head 2–3, yet the student is a tenth of
+   the ReLU run's e2e KL, because the attention runs on the lobe: cutting it takes the layer KL past the untrained
+   start (.67). Each head's constant query part (.42–.52 of the write) has 0–2 writers above threshold, firing on at
+   most 3% of tokens, so the lobe writes it. The pairs with the most work are neurons that never fire above threshold
+   (top activations −0.00 to −0.23), and none carries 0.05% of its layer's pair work. The few key neurons that fire
+   read like §12's sparse leftovers: word pieces starting with s- or T-, " the". With ReLU, a neuron under its
+   threshold writes exactly zero, which a count of firings bounds. A SiLU neuron writes everywhere, and the norm makes
+   the size of what it writes free, so a penalty on SiLU poles would have to be scale-free and see the lobe, such as
+   one on the lobe's share of each token's normalized write.
 
    Limits: one model, one seed per λ and decoder, 4k steps, the soft-rate surrogate (hard rates sit a little under the
-   cap), counts over 32 documents and the constant part over 16, the direction measures' cos .5 cut, card reads by one
-   reader, and no blind rating.
+   cap), counts over 32 documents and the constant part and lobes over 16, the direction measures' cos .5 cut, card
+   reads by one reader, and no blind rating.
