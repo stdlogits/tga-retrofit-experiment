@@ -696,3 +696,47 @@ the §9 ratings joined per unit (`analysis/channel_census/`, full tables in `dat
    units read clean 32% from unstable ICA starts, 47–80% from stable ones, and its junk sits in its low-work channels.
 5. **By eye:** almost every channel's largest query events go to the document's first token (an outlier key in every
    coordinate), a small share of most channels' work; cards need position 0 out of their events.
+
+---
+
+## 11. Pole split: restoring the three pole pairings TGA's gate drops
+
+*Each channel gets a `+` and a `−` pole with rows of their own, subtracted before the norms
+(`q = rms_normalize(act(W_q⁺ x) − act(W_q⁻ x)) · q_gain`, and keys the same, each pole pinned on its own stats). A
+channel's score `q_c k_c` then keeps all four pole pairings (`++`, `+−`, `−+`, `−−`) where the gate keeps `++`. Tied at
+init (`W⁻ = −W⁺`), the split equals the linear ICA coordinates exactly, since `silu(u) − silu(−u) = relu(u) − relu(−u) =
+u`. SiLU and ReLU poles were trained on Olmicro-810M under the canonical recipe (4k steps, `ref = 2k`, `lr = 0.03`,
+`B = 16`), beside canonical TGA rerun on the same code and Stage 1 basis. A pairing's work is the census's work (§10)
+restricted to that pairing. Pairing work, untying and cards come from 32 held-out documents. The code is on the
+`pole-split` branch (`TGALayer(split=True, act=...)`, `--split --act`, `analysis/pole_split/`); tables and cards are in
+`data/summary/pole_split_olmicro-810m-base.md`.*
+
+| run | init layer KL | final layer KL | e2e KL (Δloss) | `++` | `+−` | `−+` | `−−` work |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| split, SiLU | 0.667 | **0.0049** | **0.0005 (+0.0004)** | .32–.33 | .20–.21 | .21 | .25–.27 |
+| split, ReLU | 0.667 | **0.0053** | **0.0005 (+0.0005)** | .35–.36 | .17–.19 | .16–.18 | .29–.31 |
+| canonical TGA (rerun) | 0.875 | 0.0600 | 0.0042 (+0.0038) | 1 | — | — | — |
+
+1. **Most of TGA's starting gap comes from parts the split keeps.** Untrained, the split starts at layer KL .667 and
+   canonical TGA at .875, so dropping three pairings accounts for .21 of the .87. The rest is already there at the
+   split's linear init, so it comes from what the two share: the RMS norms taken over ICA coordinates rather than the
+   teacher's, and the per-head `q_gain` fit. Olmicro's attention has no RoPE to remove.
+2. **The split reaches the fidelity of a relaxed gate.** It ends at layer KL .005 and e2e KL .0005, against canonical
+   TGA's .060 and .0042. These are §4.5's `b = −3` numbers (.0062–.0067, .0005).
+3. **The dropped pairings carry a third to two fifths of the work.** The cross pairings together take .35–.43 of the
+   split's work, and each pairing's signed work is positive: each moves attention the way its sign says.
+4. **The poles stay tied.** The median cos(W⁻, −W⁺) per row is .985–.994 with SiLU and .996–.999 with ReLU, with the
+   10th percentile at .955 or above. The two poles' pre-activations correlate −.99 to −1.00. Both poles fire on the
+   same token for at most 2.4% of keys and 7.4% of queries (16.8% on SiLU's L14 queries). Each pole moved to cos
+   .75–.82 from its start, both together, as one linear map. The teacher is bilinear in these coordinates, so the tied
+   split already holds the student family's optimum, and the KL pays nothing for untying. A tied split is linear, so
+   apart from the per-channel gain and pinning, its channels carry no privilege that a rotation of them lacks.
+5. **Untying happens only where a pole goes quiet.** The channels with the most work are always-on queries: one query
+   pole fires on nearly every token and the other almost never. That is the case §6.4's zero-mean query pinning
+   forbade. The quiet pole's row drifts freely (mirror cos −.6 to .9), and such channels act as key features. By eye,
+   their key `+` poles read cleanly: sentence-initial *The*, sentence- and clause-final punctuation, dates and digits.
+   Their key `−` poles read as bulk: mid-word pieces and function words. Canonical TGA's channel of the same index
+   reads as related but different, since both drifted from their shared start.
+6. **Untying needs pressure the linear optimum lacks**, such as a dead zone per pole (a threshold) or a firing-rate
+   penalty. Either would cost fidelity that the split's .0005 does not yet pay. Limits: one model with three
+   attention layers, one seed, 4k steps, and no blind rating.
