@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from tga_retrofit.adapter import AttnSpec, causal_mask
@@ -118,10 +119,10 @@ def test_clamp_positive_q_gain():
     assert abs(layer.q_gain.max().item() - 3.0) < 1e-6
 
 
-def _split_layer(act: str, *, tied: bool, seed: int) -> TGALayer:
+def _split_layer(act: str, *, tied: bool, seed: int, thresh: bool = False) -> TGALayer:
     torch.manual_seed(seed)
     sp = _tiny_spec()
-    layer = TGALayer(sp, split=True, act=act)
+    layer = TGALayer(sp, split=True, act=act, thresh=thresh)
     with torch.no_grad():
         layer.q_proj.normal_(0, 0.2)
         layer.k_proj.normal_(0, 0.2)
@@ -138,6 +139,8 @@ def _split_layer(act: str, *, tied: bool, seed: int) -> TGALayer:
             layer.k_proj_neg.normal_(0, 0.2)
             layer.pin_mean_neg.normal_(0, 0.5)
             layer.pin_var_neg.uniform_(0.2, 3.0)
+            for t in layer.thresholds():
+                t.uniform_(-0.5, 1.0)
     return layer.eval()
 
 
@@ -160,8 +163,9 @@ def test_split_tied_poles_are_linear():
         assert (k - k_lin).abs().max().item() < 1e-5, act
 
 
-def test_split_freeze_and_roundtrip():
-    layer = _split_layer("relu", tied=False, seed=6)
+@pytest.mark.parametrize("thresh", [False, True])
+def test_split_freeze_and_roundtrip(thresh):
+    layer = _split_layer("relu", tied=False, seed=6, thresh=thresh)
     sp = layer.spec
     frozen = layer.freeze()
     x = torch.randn(2, 20, sp.d_model)
@@ -170,7 +174,7 @@ def test_split_freeze_and_roundtrip():
     lp1 = frozen.attn_logp(x, mask)
     assert (lp0 - lp1).abs().max().item() < 1e-5
     restored = TGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=True).eval()
-    assert restored.split and restored.act == "relu"
+    assert restored.split and restored.act == "relu" and restored.thresh == thresh
     assert (lp1 - restored.attn_logp(x, mask)).abs().max().item() < 1e-6
     unfrozen = TGALayer.from_checkpoint_state(sp, layer.export_state(), frozen=False).eval()
     assert (lp0 - unfrozen.attn_logp(x, mask)).abs().max().item() < 1e-6
@@ -207,3 +211,27 @@ def test_split_train_prep_matches_layer():
         assert (k0 - k1).abs().max().item() < 1e-5, act
         for a, b in zip(bufs, (layer.pin_mean, layer.pin_var, layer.pin_mean_neg, layer.pin_var_neg)):
             assert (a - b).abs().max().item() < 1e-6, act
+
+
+def test_zero_thresholds_change_nothing():
+    """Thresholds start at zero, where the thresholded split is the split itself (so still linear when tied)."""
+    plain = _split_layer("relu", tied=True, seed=8)
+    th = _split_layer("relu", tied=True, seed=8, thresh=True)
+    x = torch.randn(2, 18, plain.spec.d_model)
+    mask = causal_mask(18, x.device)
+    assert (plain.attn_logp(x, mask) - th.attn_logp(x, mask)).abs().max().item() == 0.0
+
+
+def test_pole_rate_moves_thresholds():
+    """The soft rate sits near each pole's hard rate, and lowering it raises every threshold."""
+    from tga_retrofit.tga import pole_rate
+
+    layer = _split_layer("relu", tied=False, seed=9, thresh=True).train()
+    x = torch.randn(4, 64, layer.spec.d_model)
+    p = layer.poles(x)
+    soft = pole_rate(p, skip=1)
+    hard = torch.stack([(u[:, 1:] > 0).float().mean() for u in p.values()]).mean()
+    assert abs(soft.item() - hard.item()) < 0.05
+    soft.backward()
+    for t in layer.thresholds():
+        assert (t.grad < 0).all()

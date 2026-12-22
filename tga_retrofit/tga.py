@@ -24,6 +24,9 @@ the poles are subtracted before the norms:
 so each channel's score ``q_c k_c`` keeps all four pole pairings (``++``, ``+−``, ``−+``, ``−−``) where
 the unsplit gate keeps ``++``. Initialized tied (``W⁻ = −W⁺``), the split reproduces the linear ICA
 coordinates exactly, since ``silu(u) − silu(−u) = relu(u) − relu(−u) = u``.
+
+Thresholds (``thresh=True``, split only): every pole gets a learned threshold ``θ``, zero at init, and
+fires on ``act(u − θ)``; a firing-rate penalty (``pole_rate``) is what moves them.
 """
 
 from __future__ import annotations
@@ -38,6 +41,23 @@ PIN_MOMENTUM = 0.05
 PIN_EPS = 1e-5
 Q_GAIN_MIN = 1e-4
 ACTS = {"silu": F.silu, "relu": F.relu}
+RATE_TAU = 0.25
+POLE_KEYS = ("q+", "k+", "q-", "k-")
+
+
+def pole_rate(p: dict[str, Tensor], skip: int, tau: float = RATE_TAU) -> Tensor:
+    """The poles' soft firing rate, the mean over poles, tokens past ``skip`` and channels of
+    ``sigmoid(u / (tau · std(u)))`` for each pole's thresholded pre-activation ``u``, the std per
+    channel over the batch and detached. Scale-free per channel; ``tau`` sets how wide a band
+    around the threshold the gradient sees."""
+    rates = []
+    for key in POLE_KEYS:
+        if key not in p:
+            continue
+        z = p[key][:, skip:].float()
+        s = z.detach().flatten(0, 1).std(dim=0).clamp_min(1e-6)
+        rates.append(torch.sigmoid(z / (tau * s)).mean())
+    return torch.stack(rates).mean()
 
 
 def rms_normalize(x: Tensor, eps: float = 1e-6) -> Tensor:
@@ -107,15 +127,19 @@ class TGALayer(nn.Module):
         norm_eps: float | None = None,
         split: bool = False,
         act: str = "silu",
+        thresh: bool = False,
     ):
         super().__init__()
         if act not in ACTS:
             raise ValueError(f"act must be one of {sorted(ACTS)}, got {act!r}")
+        if thresh and not split:
+            raise ValueError("thresholds need the pole split")
         self.spec = spec
         self.pin_eps = float(pin_eps)
         self.norm_eps = float(norm_eps if norm_eps is not None else spec.q_norm_eps)
         self.split = bool(split)
         self.act = act
+        self.thresh = bool(thresh)
         self.frozen = False
 
         hq, hkv, hd, d = spec.q_heads, spec.kv_heads, spec.head_dim, spec.d_model
@@ -141,6 +165,15 @@ class TGALayer(nn.Module):
             self.register_buffer("pin_mean_neg", torch.zeros(hkv, hd, dtype=torch.float32))
             self.register_buffer("pin_var_neg", torch.ones(hkv, hd, dtype=torch.float32))
             self.register_buffer("k_bias_neg_frozen", None)
+        if self.thresh:
+            for sfx in ("", "_neg"):
+                self.register_parameter(f"q_thresh{sfx}", nn.Parameter(torch.zeros(hq, hd, dtype=torch.float32)))
+                self.register_parameter(f"k_thresh{sfx}", nn.Parameter(torch.zeros(hkv, hd, dtype=torch.float32)))
+
+    def thresholds(self) -> list[nn.Parameter]:
+        if not self.thresh:
+            return []
+        return [self.q_thresh, self.k_thresh, self.q_thresh_neg, self.k_thresh_neg]
 
     def matrices(self) -> list[nn.Parameter]:
         """The 2D projections ``NorMuonH`` trains (both poles' rows under the split)."""
@@ -151,7 +184,7 @@ class TGALayer(nn.Module):
 
     def biases(self) -> list[nn.Parameter]:
         out = [self.q_bias] + ([self.q_bias_neg] if self.split else [])
-        return [b for b in out if b is not None]
+        return [b for b in out if b is not None] + self.thresholds()
 
     @classmethod
     def from_teacher_and_basis(
@@ -162,8 +195,9 @@ class TGALayer(nn.Module):
         *,
         split: bool = False,
         act: str = "silu",
+        thresh: bool = False,
     ) -> TGALayer:
-        layer = cls(spec, split=split, act=act)
+        layer = cls(spec, split=split, act=act, thresh=thresh)
         Wq_init, Wk_init, bq_init = absorb_ica_weights(spec, teacher_w, bases_per_kv)
         with torch.no_grad():
             layer.q_proj.copy_(Wq_init)
@@ -273,18 +307,27 @@ class TGALayer(nn.Module):
         return self._pin(F.linear(xm, w).view(B, T, sp.kv_heads, sp.head_dim), neg=neg)
 
     def poles(self, x: Tensor) -> dict[str, Tensor]:
-        """Each pole's pre-activation ``[B, T, heads, HD]``: ``q+``, ``k+`` and, under the split, ``q-``, ``k-``."""
+        """Each pole's pre-activation ``[B, T, heads, HD]``, less its threshold: ``q+``, ``k+`` and, under
+        the split, ``q-``, ``k-``. A pole fires where its entry is positive."""
         xm = x.to(self.q_proj.dtype)
         out = {"q+": self._q_raw(xm), "k+": self._k_z(xm)}
         if self.split:
             out["q-"] = self._q_raw(xm, neg=True)
             out["k-"] = self._k_z(xm, neg=True)
+        if self.thresh:
+            for side in ("q", "k"):
+                out[f"{side}+"] = out[f"{side}+"] - getattr(self, f"{side}_thresh").float()
+                out[f"{side}-"] = out[f"{side}-"] - getattr(self, f"{side}_thresh_neg").float()
         return out
 
     def qk(self, x: Tensor, *, return_z: bool = False):
         """Compute NoPE TGA ``(q, k)`` ``[B, H, T, HD]``, ``[B, KV, T, HD]`` in FP32 (and optionally the ``+`` pole's key pre-activation ``z``)."""
-        act = ACTS[self.act]
         p = self.poles(x)
+        q, k = self.qk_from_poles(p)
+        return (q, k, p["k+"]) if return_z else (q, k)
+
+    def qk_from_poles(self, p: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+        act = ACTS[self.act]
         qa = act(p["q+"])
         ka = act(p["k+"])
         if self.split:
@@ -292,12 +335,16 @@ class TGALayer(nn.Module):
             ka = ka - act(p["k-"])
         q = (rms_normalize(qa, self.norm_eps) * self.q_gain).transpose(1, 2)
         k = rms_normalize(ka, self.norm_eps).transpose(1, 2)
-        return (q, k, p["k+"]) if return_z else (q, k)
+        return q, k
 
     def attn_logp(self, x: Tensor, mask: Tensor, *, return_all: bool = False):
         """Compute NoPE TGA log attention probabilities ``[B, H, T, T]`` in FP32 (zero-copy GQA matmul)."""
-        sp = self.spec
         q, k, z = self.qk(x, return_z=True)
+        lp = self.logp(q, k, mask)
+        return (lp, q, k, z) if return_all else lp
+
+    def logp(self, q: Tensor, k: Tensor, mask: Tensor) -> Tensor:
+        sp = self.spec
         B, H, T, HD = q.shape
         KV, G = sp.kv_heads, sp.gqa_groups
         qg = q.view(B, KV, G, T, HD)
@@ -307,8 +354,7 @@ class TGALayer(nn.Module):
         else:
             logits = torch.matmul(qg, kg.transpose(-1, -2))
         logits = logits.reshape(B, H, T, T) * sp.scaling
-        lp = logits.masked_fill(~mask, -1e9).log_softmax(dim=-1)
-        return (lp, q, k, z) if return_all else lp
+        return logits.masked_fill(~mask, -1e9).log_softmax(dim=-1)
 
     def _folded_key(self, *, neg: bool = False) -> tuple[Tensor, Tensor]:
         """A pole's key projection with its pinning stats folded in: ``(k_proj_frozen, k_bias_frozen)``."""
@@ -331,7 +377,7 @@ class TGALayer(nn.Module):
     def freeze(self) -> TGALayer:
         """Return a frozen copy with key pinning stats folded into ``(k_proj, k_bias_frozen)``."""
         sp = self.spec
-        out = TGALayer(sp, pin_eps=self.pin_eps, norm_eps=self.norm_eps, split=self.split, act=self.act)
+        out = TGALayer(sp, pin_eps=self.pin_eps, norm_eps=self.norm_eps, split=self.split, act=self.act, thresh=self.thresh)
         out = out.to(self.q_proj.device)
         out.q_proj.copy_(self.q_proj.float())
         out.q_gain.copy_(self.q_gain.float())
@@ -351,6 +397,8 @@ class TGALayer(nn.Module):
             wk, bk = self._folded_key(neg=True)
             out.k_proj_neg.copy_(wk)
             out.k_bias_neg_frozen = bk.clone()
+        for t_out, t_in in zip(out.thresholds(), self.thresholds()):
+            t_out.copy_(t_in.float())
         out.frozen = True
         out.eval()
         return out
@@ -375,7 +423,10 @@ class TGALayer(nn.Module):
             "norm_eps": self.norm_eps,
             "split": self.split,
             "act": self.act,
+            "thresh": self.thresh,
         }
+        if self.thresh:
+            state.update({n: cpu(getattr(self, n)) for n in ("q_thresh", "k_thresh", "q_thresh_neg", "k_thresh_neg")})
         if self.split:
             state.update(
                 {
@@ -399,6 +450,7 @@ class TGALayer(nn.Module):
             norm_eps=float(state.get("norm_eps", spec.q_norm_eps)),
             split=split,
             act=str(state.get("act", "silu")),
+            thresh=bool(state.get("thresh", False)),
         )
         with torch.no_grad():
             layer.q_gain.copy_(state["q_gain"].float())
@@ -414,5 +466,7 @@ class TGALayer(nn.Module):
                     setattr(layer, f"k_bias{sfx}_frozen", state[f"k_bias{sfx}_frozen"].float().clone())
                 else:
                     getattr(layer, f"k_proj{sfx}").copy_(state[f"k_proj{sfx}"].float())
+            for n in ("q_thresh", "k_thresh", "q_thresh_neg", "k_thresh_neg") if layer.thresh else ():
+                getattr(layer, n).copy_(state[n].float())
             layer.frozen = frozen
         return layer

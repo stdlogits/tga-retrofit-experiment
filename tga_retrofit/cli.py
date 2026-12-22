@@ -64,6 +64,12 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--split", action="store_true", help="Pole split: a + and a − pole per channel, tied at init")
     p.add_argument("--act", default="silu", choices=["silu", "relu"], help="The poles' nonlinearity (relu needs --split)")
+    p.add_argument(
+        "--rate-lambda",
+        type=float,
+        default=0.0,
+        help="With --split: a learned threshold per pole and this weight on the poles' soft firing rate",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -167,6 +173,7 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             split=args.split,
             act=args.act,
+            rate_lambda=args.rate_lambda,
         )
         return
 
@@ -214,6 +221,7 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             split=args.split,
             act=args.act,
+            rate_lambda=args.rate_lambda,
         )
         interpret_checkpoint(
             ckpt_path,
