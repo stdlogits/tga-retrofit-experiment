@@ -496,18 +496,17 @@ def build_optimizers(layers: dict[int, torch.nn.Module], *, lr: float = 3e-2) ->
     """Build the authoritative NorMuonH + NAdam stack (call before casting working weights to BF16)."""
     matrices = []
     q_gains = []
-    q_biases = []
+    unconstrained = []
     for l in sorted(layers):
         mod = layers[l]
-        matrices.extend([mod.q_proj, mod.k_proj])
+        matrices.extend(mod.matrices())
         q_gains.append(mod.q_gain)
-        if mod.q_bias is not None:
-            q_biases.append(mod.q_bias)
+        unconstrained.extend(mod.unconstrained_params())
 
     opt_m = NorMuonH([{"params": matrices, "lr": lr, "base_lr": lr}], lr=lr)
     nadam_groups = [{"params": q_gains, "lr": lr, "base_lr": lr, "min_val": Q_GAIN_MIN}]
-    if q_biases:
-        nadam_groups.append({"params": q_biases, "lr": lr, "base_lr": lr, "min_val": None})
+    if unconstrained:
+        nadam_groups.append({"params": unconstrained, "lr": lr, "base_lr": lr, "min_val": None})
     opt_g = NAdam(nadam_groups, lr=lr)
     opt_m.materialize()
     opt_g.materialize()

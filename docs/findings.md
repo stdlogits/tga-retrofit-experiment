@@ -1,16 +1,13 @@
 # Findings
 
-Measured results for retrofitting **Triply Gated Attention (TGA)** (canonical condition `S`: NoPE + unpinned pre-norm
-query SiLU with `q_gain > 0` + pinned pre-norm key SiLU) into pretrained transformers.
+Measured results for retrofitting **Split Triply Gated Attention (sTGA, condition `DB`)** — NoPE + pinned pre-norm Q/K
+SiLU + per-head Hyperball bilinear routing `B_h` + static query bias `b_sink`, initialized from separate Q-ICA and K-ICA
+bases — into pretrained transformers.
 
-Sections 1–7 preserve the full empirical progression and ablations that led to the final recipe: Section 1 records the
-exploratory post-norm baseline; Sections 2–5 develop and ratify pre-norm key-SiLU (`b = 0.0`, `NorMuonH` + `NAdam`,
-WSD+`rsqrt`); Section 6 develops and ratifies canonical TGA (`S`, unpinned Q + `q_gain > 0` + pinned K, `lr = 0.03`);
-Section 7 ablates Stage 1 basis alternatives across both models and confirms standard `logcosh` FastICA as the default.
-After ratification, rejected options (key-only DGA, non-zero thresholds, and alternative basis ablations) and
-intermediate sweep logs were pruned from the codebase and `data/summary/`, leaving only the canonical TGA pipeline and
-canonical summaries (`data/summary/ica_*.md`, `distill_*_tga_s*.md`, `cards_*_tga_s*.md`). Section 8 synthesizes the
-ratified technique, CUDA optimization benchmarks, and open questions.
+Sections 1–8 preserve the empirical progression to diagonal TGA (`S`, unpinned Q + pinned K); Sections 9–10 audit
+blind legibility and channel usage; Sections 11–15 explore the pole-split branch; Section 16 develops and ratifies
+**canonical sTGA (`DB`, `pinQ + b_sink + Q+K ICA`)** as the sole architecture on `main`, pruning obsolete diagonal-`S`
+and ablation dials.
 
 ---
 
@@ -985,3 +982,71 @@ At λ = 1 the two decoders match (layer KL .102 learned, .105 fixed).
    Limits: one model, one seed per λ and decoder, 4k steps, the soft-rate surrogate (hard rates sit a little under the
    cap), counts over 32 documents and the constant part and lobes over 16, the direction measures' cos .5 cut, card
    reads by one reader, and no blind rating.
+
+---
+
+## 16. Split-TGA / bilinear QK routing (condition `DB` / sTGA)
+
+*Adding `pretrain-experiment` condition `DB`'s per-query-head bilinear routing matrix $B_h \in \mathbb{R}^{d \times d}$
+(Hyperball sphere of radius $\sqrt{d}$, trained by `NorMuonH` with `q_proj`/`k_proj`) between gated query neurons
+$u_h = \operatorname{rms\_normalize}(\operatorname{act}(z_{q,h})) \odot g_h$ ($g_h \ge 10^{-4}$) and gated key
+neurons $v_g = \operatorname{rms\_normalize}(\operatorname{act}(z_{k,g}))$, so SDPA receives
+$\tilde{q}_h = u_h B_h$ (or $u_h B_h + b_{\text{sink},h}$ with a learnable per-head static query bias
+$b_{\text{sink},h} \in \mathbb{R}^d$ trained by `NAdam`). Because $\tilde{q}_h$ has standard shape `[B, H, T, HD]`,
+sTGA uses the same Triton fused causal Flash-Attention-KL kernel at full speed and leaves the KV cache unchanged.
+Tested across `allenai/olmicro-810m-base` (`4k × B = 16`, `ref = 2k`, native NoPE, `G = 2`, `HD = 128`) and
+`Qwen/Qwen3.5-2B` (`2k × B = 16`, `ref = 2k`, partial RoPE → NoPE, `G = 4`, `HD = 256`), varying query pinning
+(`--pin-q`, folded cleanly at `freeze()`), `--b-sink`, activation (`silu` vs. `relu`), and Stage 1 initialization
+(shared K-ICA with $B_h = I$ vs. separate per-head Q-ICA and K-ICA with exact linear-logit init
+$B_h \propto \operatorname{diag}(s_Q\tau_Q) W_Q^{-\top} W_K^{-1} \operatorname{diag}(s_K\tau_K)$,
+$b_{\text{sink},h} \propto \mu_Q^\top W_K^{-1} \operatorname{diag}(s_K\tau_K)$). Code on the `stga` branch
+(`--bilinear`, `--pin-q`, `--b-sink`, `--act`, `--qk-ica`, `ica --queries`, `analysis/stga/analyze.py`); full audits
+and edge cards in `data/summary/stga_{olmicro-810m-base,qwen3.5-2b}.{md,json}` and `data/summary/cards_*_stga_*.md`.*
+
+### 16.1 Olmicro-810M-base (`4k × B = 16`, `ref = 2k`, `lr = 0.03` unless noted; 32-doc audit, 64-doc e2e)
+
+| run | config | layer KL | e2e KL (Δloss) | `q` μ/σ med | `q` rate / kurt / PR | `k` kurt / PR | lobe-cut KL (Q / K / both) | twins | `qg` max | `B_h` diagE / row PR / `mean_u_surv` | `sink_E` / neg-B work |
+|---|---|---:|---:|---:|---|---|---|---:|---:|---|---|
+| *§6.4 canonical `S`* | `S silu` (unpin Q) | .0610 | .0043 (+.0037) | +0.94 | .83 / 1.19 / 28.8 | 3.73 / 17.4 | .249 / .182 / .223 | 0/24 | 25.8 | — | — |
+| *§6.4 pinned `S`* | `S silu +pinQ` | .0993 | .0079 (+.0069) | ~0 | .52 / 2.21 / 9.8 | 3.32 / 18.3 | — | 24/24 | 15.8 | — | — |
+| `stga_raw_s4000` | `DB silu` *(escaped)* | **.0439** | **.0028 (+.0025)** | **+1.88** | **.98 / 0.46 / 43.9** | 4.02 / 17.2 | .087 / .096 / .164 | 1/24 | 6.7 | 15.1% / 23.0 / 0.498 | 0% / 47.7% |
+| `stga_pinq_nosink_s4000` | `DB silu +pinQ` | .0690 | .0058 (+.0050) | +0.02 | .52 / 2.70 / 18.2 | 3.60 / 17.8 | **.849** / .116 / .736 | 0/24 | 4.4 | 20.1% / 18.8 / **1.762** | 0% / 44.1% |
+| **`stga_pinq_sink_s4000`** | **`DB silu +pinQ +sink`** | **.0658** | **.0056 (+.0056)** | **+0.03** | **.52 / 2.81 / 18.4** | **3.62 / 17.8** | **.116 / .116 / .193** | 1/24 | **3.5** | **24.3% / 16.8 / 0.580** | 35.1% / 48.4% |
+| `stga_pinq_sink_lr5e2` | `DB silu +pinQ +sink` (`lr=.05`) | .0659 | .0057 (+.0062) | +0.03 | .52 / 2.88 / 18.3 | 3.64 / 17.8 | .115 / .115 / .192 | 1/24 | 3.4 | 19.0% / 20.3 / 0.512 | 35.1% / 48.4% |
+| `stga_qkica_pinq_sink` | `DB silu +pinQ +sink qkICA` | .0676 | .0056 (+.0056) | +0.03 | .52 / **3.02** / 18.1 | **3.87 / 17.4** | .119 / .118 / .198 | **0/24** | **3.3** | 0.8% / 25.7 / 0.550 | 34.6% / 48.6% |
+| **`stga_relu_pinq_sink`** | **`DB relu +pinQ +sink`** | .0736 | .0062 (+.0071) | +0.02 | .51 / 2.37 / 19.2 | 2.78 / 20.8 | n/a (100%+) | **0/24** | 4.0 | **40.1% / 9.3 / 0.442** | 25.0% / 46.0% |
+| `stga_relu_qkica_pinq_sink` | `DB relu +pinQ +sink qkICA` | .0750 | .0061 (+.0067) | +0.02 | .51 / 2.44 / 19.1 | 2.84 / 20.4 | n/a (100%+) | **0/24** | 4.1 | 0.8% / 17.9 / 0.439 | 25.2% / 46.5% |
+
+### 16.2 Qwen3.5-2B (`2k × B = 16`, `ref = 2k`, `lr = 0.03`; 32-doc audit, 64-doc e2e)
+
+| run | config | layer KL | e2e KL (Δloss) | `q` μ/σ med | `q` rate / kurt / PR | `k` kurt / PR | lobe-cut KL (Q / K / both) | twins | `qg` max | `B_h` diagE / row PR / `mean_u_surv` | `sink_E` / neg-B work |
+|---|---|---:|---:|---:|---|---|---|---:|---:|---|---|
+| *§7.3 canonical `S` (`2k`)* | `S silu` (unpin Q) | .0778 | .0107 (+.0076) | +1.00 | .85 / 1.19 / 46.1 | 4.38 / 29.9 | .158 / .269 / .254 | 0/12 | 21.8 | — | — |
+| *§7.3 pinned `S` (`4k`)* | `S silu +pinQ` | .0882 | .0136 (+.0101) | ~0 | ~.5 / 2.36 / 15.1 | 3.43 / 34.0 | — | 12/12 | 17.0 | — | — |
+| `stga_raw_s2000` | `DB silu` *(escaped)* | **.0587** | **.0082 (+.0066)** | **+1.49** | **.94 / 0.65 / 68.6** | 4.44 / 29.9 | .101 / .103 / .172 | 0/12 | 9.2 | 17.6% / 33.2 / 0.582 | 0% / 48.5% |
+| **`stga_pinq_sink_s2000`** | **`DB silu +pinQ +sink`** | **.0700** | **.0106 (+.0082)** | **+0.03** | **.51 / 3.32 / 30.3** | 4.28 / 30.6 | **.132 / .113 / .207** | **0/12** | **6.2** | 14.6% / 36.8 / 0.510 | 29.2% / 48.7% |
+| `stga_qkica_pinq_sink` | `DB silu +pinQ +sink qkICA` | .0707 | .0109 (+.0092) | +0.03 | .52 / **3.53 / 29.1** | 4.37 / 30.1 | .127 / .114 / .205 | **0/12** | 6.3 | 0.4% / 56.4 / 0.475 | 31.3% / 49.0% |
+| **`stga_relu_pinq_sink`** | **`DB relu +pinQ +sink`** | .0785 | .0117 (+.0110) | +0.02 | .51 / 2.78 / 33.3 | 3.47 / 36.4 | n/a (100%+) | **0/12** | **5.3** | **21.3% / 26.7 / 0.484** | 18.1% / 47.1% |
+
+Per-layer `stga_pinq_sink_s2000` KL on Qwen3.5-2B vs. canonical `S` (`tga_canon_ica_s2k`): L3 `.1101` vs. `.1174`, L7 `.1193` vs. `.1298`, L11 `.0639` vs. `.0750`, L15 `.0530` vs. `.0615`, L19 `.0428` vs. `.0473`, L23 `.0311` vs. `.0359` — lower at every layer.
+
+### 16.3 Key findings
+
+1. **Verbatim `DB` (`stga_raw`, unpinned `q` + signed `B_h`) triggers the predicted query-linearization escape.**
+   With signed $B_h$ and unpinned queries, `q` shifts strongly positive (`q μ/σ = +1.88` on Olmicro, `+1.49` on Qwen; `q_rate = 0.98` and `0.94`) while $B_h$ damps the constant shift (`1^T B` survival `0.41–0.54`). Query kurtosis collapses (`1.19 → 0.46` Olmicro, `1.19 → 0.65` Qwen; `0.26–0.34` in Qwen L11/L15) and `q_PR` inflates (`28.8 → 43.9`, `46.1 → 68.6`), driving KL down to key-only DGA levels (`0.0028` Olmicro, `0.0082` Qwen) by bypassing the query gate.
+2. **Pinning `q` without `b_sink` triggers a second escape through `mean(u) @ B_h` and Q's SiLU negative lobe — which `b_sink` closes.**
+   In `stga_pinq_nosink_s4000`, $B_h$ prevents §6.4's twin-key pairs (`0/24`), but because zero-mean pinning removes the non-gauge query mean $\mu_Q$, $B_h$ amplifies $\mathbb{E}[u_h]$ by 3× (`mean_u_surv = 1.762` vs. `0.580`) and balances it against SiLU's negative trough on `q`: cutting Q's negative lobe (ReLU in SiLU's place without retraining) blows layer KL from `.069 → .849` (`1.406` in L9). Adding `b_sink` (`stga_pinq_sink`) gives $\mu_Q$ an explicit $H \times d$ home (`29–35%` of routed query energy, `6.7–10.1%` of absolute work), drops `mean_u_surv` to `0.51–0.58`, cuts Q lobe-cut KL 7.3× (`0.849 → 0.116`, cleaner than canonical `S`'s `0.249`), eliminates `q_gain` blowups (`max 3.3–6.3` vs. `21.8–25.8` in `S`), and keeps `freeze()` exact to 4 decimal places (`pinned == frozen` e2e KL everywhere).
+3. **`DB + pinQ + b_sink` puts queries on the same 50%-sparse footing as keys and beats canonical (unpinned) `S` on Qwen3.5-2B.**
+   On `G = 4`, `HD = 256` Qwen3.5-2B, `stga_pinq_sink_s2000` beats unpinned canonical `S` by 10% on layer KL (`.0700` vs. `.0778`, e2e `.0106` vs. `.0107`) while lifting `q_kurt` 2.8× (`1.19 → 3.32`) and cutting `q_PR` by a third (`46.1 → 30.3`, matching `k_PR = 30.6`). On `G = 2`, `HD = 128` Olmicro-810M, it beats pinned `S` by 34% on layer KL (`.0658` vs. `.0993`, e2e `.0056` vs. `.0079`) and sits close to unpinned `S` (`.0610 / .0043`) with 2.4× sharper queries (`q_kurt = 2.81`, `q_PR = 18.4`). `lr = 0.03` ties `lr = 0.05` on KL (`.0658` vs. `.0659`) while keeping $B_h$ sparser (`row PR 16.8` vs. `20.3`).
+4. **`ReLU` closes the negative lobe by construction and makes $B_h$ nearly 2× sparser at modest KL cost.**
+   `stga_relu_pinq_sink` gives 100% strictly non-negative Q and K with zero twins (`0/24`, `0/12`), `q_gain max = 4.0 / 5.3`, and much sparser routing (`diag_E = 40.1%`, `row/col PR = 9.3/9.6` on Olmicro; `21.3%`, `26.7/27.9` on Qwen) at `.0736 / .0062` (Olmicro) and `.0785 / .0117` (Qwen, virtually matching canonical SiLU `S`'s `.0778` layer KL).
+5. **What $B_h$ learns, K-ICA vs. Q+K ICA, and by-eye reads:**
+   - Learned $B_h$ is sparse many-to-many (`row/col PR = 9.3–17.5 / 128` on Olmicro, `26.7–38.3 / 256` on Qwen) with **46–49% of total bilinear work carried by negative (`B_h < 0`) repulsive edges** — confirming why signed routing is load-bearing.
+   - Separate **Q+K ICA (`qkICA`)** matches K-ICA fidelity (`.0056` Olmicro, `.0109` Qwen), gives slightly higher Q and K kurtosis (`3.02 / 3.53` and `3.87 / 4.37`) and `0/24` / `0/12` twins, and recovers the same semantic/orthographic edges off-diagonal (`diag_E = 0.4–0.8%`, e.g. Olmicro L4 `q76→k105` `B=+0.92` `L/l`, `q50→k108` `B=+0.88` `S/s`, L14 `q47→k37` `B=+0.56` digits → space-before-number). However, starting $B_h$ from the dense cross-basis matrix $W_Q^{-\top} W_K^{-1}$ leaves $B_h$ ~1.5× denser after distillation (`row PR 25.7` vs. `16.8` on Olmicro; `56.4` vs. `36.8` on Qwen) than K-ICA's $B_h = I$ start.
+   - By eye (`cards_olmicro-810m-base_stga_pinq_sink_s4000.md`, `_relu_`, `_qkica_`; `cards_qwen3.5-2b_stga_pinq_sink_s2000.md`), top edges and S/R lens reads are sharp on both diagonal matches (Olmicro L4 orthographic `S/L/F/R/O/A`; L9 `q127→k127` institutions, `q97→k97` nations/cities; L14 `q120→k120` hospitals/infrastructure, `q56→k56` crime/illegal, `q34→k34` line-end → `⏎⏎`, `q37→k37` copula/comparative → predicate adjectives; Qwen L11 `q248→k248` nations/world, L15 `q140→k140` rare entity recall `Vitamin B → Pellagra`, L19 `q78→k78` rare subwords `ymca`/`Centipede`, L23 `q239→k239` epistemic verbs `understand → know/aware`) and cross-channel routing (Olmicro L4 `q47→k73` `.` → `.⏎⏎`, `q88→k11` `schedule·events → meetings·afternoon·traffic`, L14 `q33→k66` `by·acknowledgement to` → proper names, `q124→k71` `has/could → be/been`; Qwen L11 `q181→k42` `⏎⏎ → The`, L15 `q56→k84` subject → auxiliary `had/have/were/will`), while `b_sink` cleanly absorbs L9's document-start sink (`h13/h12 k110`, `A0 = 0.80–0.95`).
+
+   Limits: two hybrid models (no full-RoPE dense model or high-head-count MHA like Olmo-Hybrid-7B yet), one seed per config, 32-doc local audit, card reads from top edges by one reader, and **no §9 blind legibility test on random units yet** (so whether `sTGA + pinQ + b_sink` beats canonical `S` or closes the gap to unretrofitted Stage 1 ICA on random units remains open).
+
+### 16.4 Ratification
+
+Because diagonal `S` did not beat unretrofitted Stage 1 ICA on blind legibility (§9) and suffered from unpinned query drift, high `q_gain` tails, and forced 1-to-1 channel coupling, **`sTGA + pinQ + b_sink` with separate Q-ICA and K-ICA initialization (`SiLU`, `lr = 0.03`, `NorMuonH` Hyperball on `W_q`, `W_k`, `B_h`, `NAdam` on `q_gain >= 1e-4` and `q_sink`) is ratified as the sole canonical architecture on `main`**, replacing diagonal `S` and pruning the temporary ablation flags (`--bilinear`, `--pin-q`, `--b-sink`, `--act`, `--qk-ica`).

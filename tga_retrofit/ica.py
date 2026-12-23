@@ -28,7 +28,7 @@ from torch import Tensor
 
 from .adapter import TeacherAttention, configure_cuda, default_device
 from .cache import TeacherCache
-from .paths import SUMMARY, ica_path, model_stem
+from .paths import SUMMARY, ica_path, model_stem, q_ica_path
 
 _CHECK_EVERY = 10
 
@@ -265,6 +265,7 @@ def _whitened_random_null(pca_e: dict, pca_o: dict) -> float:
 def fit_model_ica(
     cache: TeacherCache,
     *,
+    side: str = "both",
     rank_tol: float = 1e-4,
     max_iter: int = 400,
     tol: float = 1e-4,
@@ -272,11 +273,39 @@ def fit_model_ica(
     device_name: str | None = None,
     overwrite: bool = False,
     log=print,
-) -> Path:
-    """Stage 1: fit full-head post-``k_norm`` ``logcosh`` FastICA per ``(layer, kv_head)``."""
-    out_path = ica_path(cache.model_id, cache.seq_len)
+) -> Path | tuple[Path, Path]:
+    """Stage 1: fit full-head post-norm ``logcosh`` FastICA for keys (``side='k'``), queries
+    (``side='q'``), or both (default ``side='both'`` for canonical sTGA)."""
+    if side == "both":
+        kp = fit_model_ica(
+            cache,
+            side="k",
+            rank_tol=rank_tol,
+            max_iter=max_iter,
+            tol=tol,
+            workers=workers,
+            device_name=device_name,
+            overwrite=overwrite,
+            log=log,
+        )
+        qp = fit_model_ica(
+            cache,
+            side="q",
+            rank_tol=rank_tol,
+            max_iter=max_iter,
+            tol=tol,
+            workers=workers,
+            device_name=device_name,
+            overwrite=overwrite,
+            log=log,
+        )
+        assert isinstance(kp, Path) and isinstance(qp, Path)
+        return kp, qp
+    if side not in ("k", "q"):
+        raise ValueError(f"side must be 'k', 'q', or 'both', got {side!r}")
+    out_path = ica_path(cache.model_id, cache.seq_len) if side == "k" else q_ica_path(cache.model_id, cache.seq_len)
     if out_path.exists() and not overwrite:
-        log(f"ICA basis already present at {out_path}; pass --overwrite to refit")
+        log(f"ICA ({side}) basis already present at {out_path}; pass --overwrite to refit")
         return out_path
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -287,15 +316,20 @@ def fit_model_ica(
     even_idx = cache.calib_fit_indices
     odd_idx = cache.eval_indices
     skip = cache.skip
+    head_tag = "kv" if side == "k" else "q"
 
     t0 = time.time()
     log(
-        f"fitting Stage 1 ICA on {cache.model_id}: "
+        f"fitting Stage 1 ICA ({side}) on {cache.model_id}: "
         f"{len(cache.att_layers)} layers, {len(even_idx)} fit docs / {len(odd_idx)} held-out docs "
         f"(device: {device}) ..."
     )
 
-    tasks = [(l, g) for l in cache.att_layers for g in range(cache.specs[l].kv_heads)]
+    tasks = [
+        (l, g)
+        for l in cache.att_layers
+        for g in range(cache.specs[l].kv_heads if side == "k" else cache.specs[l].q_heads)
+    ]
     results: dict[tuple[int, int], dict] = {}
 
     if device.type == "cuda":
@@ -305,26 +339,27 @@ def fit_model_ica(
         with torch.inference_mode():
             for l in cache.att_layers:
                 sp = cache.specs[l]
+                n_heads = sp.kv_heads if side == "k" else sp.q_heads
                 ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=cache.dtype).to(device)
                 xe = cache.load_x(l, even_idx, device=device)
                 xo = cache.load_x(l, odd_idx, device=device)
-                _, ke = ta.qk(xe)
-                _, ko = ta.qk(xo)
-                ke = ke[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim)
-                ko = ko[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim)
-                del ta, xe, xo
+                qe, ke = ta.qk(xe)
+                qo, ko = ta.qk(xo)
+                xe_h = (ke if side == "k" else qe)[:, skip:].reshape(-1, n_heads, sp.head_dim)
+                xo_h = (ko if side == "k" else qo)[:, skip:].reshape(-1, n_heads, sp.head_dim)
+                del ta, xe, xo, qe, ke, qo, ko
 
                 pcas_even: dict[int, dict] = {}
                 pcas_odd: dict[int, dict] = {}
-                keys_odd_cpu: dict[int, Tensor] = {}
-                for g in range(sp.kv_heads):
-                    pcas_even[g] = _pca_whiten(ke[:, g], rank_tol, device)
-                    pcas_odd[g] = _pca_whiten(ko[:, g], rank_tol, device)
-                    keys_odd_cpu[g] = ko[:, g].cpu()
-                del ke, ko
+                odd_cpu: dict[int, Tensor] = {}
+                for g in range(n_heads):
+                    pcas_even[g] = _pca_whiten(xe_h[:, g], rank_tol, device)
+                    pcas_odd[g] = _pca_whiten(xo_h[:, g], rank_tol, device)
+                    odd_cpu[g] = xo_h[:, g].cpu()
+                del xe_h, xo_h
 
                 groups: dict[tuple[int, int], list[tuple[str, int, int, Tensor]]] = defaultdict(list)
-                for g in range(sp.kv_heads):
+                for g in range(n_heads):
                     ze = pcas_even[g]["Z"]
                     zo = pcas_odd[g]["Z"]
                     groups[(ze.shape[0], ze.shape[1])].append(("e", g, 0, ze))
@@ -347,10 +382,10 @@ def fit_model_ica(
                                 fits_o[g] = fit
                         del z_batch, R_batch
 
-                for g in range(sp.kv_heads):
+                for g in range(n_heads):
                     key = (l, g)
                     fit_e, fit_o = fits_e[g], fits_o[g]
-                    Ko = keys_odd_cpu[g]
+                    Ko = odd_cpu[g]
                     Ko_c = Ko.double() - fit_e["mu"]
                     y_ica = Ko_c @ fit_e["W"].T
                     r = int(fit_e["rank"])
@@ -371,34 +406,35 @@ def fit_model_ica(
                     }
                     results[key] = {"fit": fit_e, "stats": stats}
                     log(
-                        f"  L{l} kv{g}: rank={stats['rank']} kurt {stats['kurt_nat']:.2f}->{stats['kurt_ica']:.2f} "
+                        f"  L{l} {head_tag}{g}: rank={stats['rank']} kurt {stats['kurt_nat']:.2f}->{stats['kurt_ica']:.2f} "
                         f"|skew| {stats['skew_nat']:.2f}->{stats['skew_ica']:.2f} "
                         f"split-half {stats['split_half']:.2f} ({stats['split_null']:.2f}) iters={stats['n_iter']}"
                     )
-                del pcas_even, pcas_odd, keys_odd_cpu, groups, fits_e, fits_o
+                del pcas_even, pcas_odd, odd_cpu, groups, fits_e, fits_o
                 torch.cuda.empty_cache()
     else:
         # CPU / MPS path
-        keys_even: dict[tuple[int, int], Tensor] = {}
-        keys_odd: dict[tuple[int, int], Tensor] = {}
+        even_h: dict[tuple[int, int], Tensor] = {}
+        odd_h: dict[tuple[int, int], Tensor] = {}
         with torch.inference_mode():
             for l in cache.att_layers:
                 sp = cache.specs[l]
+                n_heads = sp.kv_heads if side == "k" else sp.q_heads
                 ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=cache.dtype).to(device)
                 xe = cache.load_x(l, even_idx, device=device)
                 xo = cache.load_x(l, odd_idx, device=device)
-                _, ke = ta.qk(xe)
-                _, ko = ta.qk(xo)
-                ke = ke[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
-                ko = ko[:, skip:].reshape(-1, sp.kv_heads, sp.head_dim).cpu()
-                for g in range(sp.kv_heads):
-                    keys_even[(l, g)] = ke[:, g].contiguous()
-                    keys_odd[(l, g)] = ko[:, g].contiguous()
+                qe, ke = ta.qk(xe)
+                qo, ko = ta.qk(xo)
+                xe_h = (ke if side == "k" else qe)[:, skip:].reshape(-1, n_heads, sp.head_dim).cpu()
+                xo_h = (ko if side == "k" else qo)[:, skip:].reshape(-1, n_heads, sp.head_dim).cpu()
+                for g in range(n_heads):
+                    even_h[(l, g)] = xe_h[:, g].contiguous()
+                    odd_h[(l, g)] = xo_h[:, g].contiguous()
 
-        log(f"  extracted calibration keys in {time.time() - t0:.1f}s")
+        log(f"  extracted calibration {side} vectors in {time.time() - t0:.1f}s")
 
         def _fit_one(key: tuple[int, int]) -> tuple[tuple[int, int], dict]:
-            Ke, Ko = keys_even[key], keys_odd[key]
+            Ke, Ko = even_h[key], odd_h[key]
             pca_e = _pca_whiten(Ke, rank_tol, torch.device("cpu"))
             pca_o = _pca_whiten(Ko, rank_tol, torch.device("cpu"))
             accel = device if device.type == "mps" else None
@@ -437,7 +473,7 @@ def fit_model_ica(
                 results[k] = res
                 s = res["stats"]
                 log(
-                    f"  L{k[0]} kv{k[1]}: rank={s['rank']} kurt {s['kurt_nat']:.2f}->{s['kurt_ica']:.2f} "
+                    f"  L{k[0]} {head_tag}{k[1]}: rank={s['rank']} kurt {s['kurt_nat']:.2f}->{s['kurt_ica']:.2f} "
                     f"|skew| {s['skew_nat']:.2f}->{s['skew_ica']:.2f} "
                     f"split-half {s['split_half']:.2f} ({s['split_null']:.2f}) iters={s['n_iter']}"
                 )
@@ -448,6 +484,7 @@ def fit_model_ica(
     payload = {
         "model_id": cache.model_id,
         "seq_len": cache.seq_len,
+        "side": side,
         "rank_tol": rank_tol,
         "att_layers": cache.att_layers,
         "bases": {k: v["fit"] for k, v in results.items()},
@@ -456,23 +493,24 @@ def fit_model_ica(
     torch.save(payload, out_path)
 
     md = [
-        f"# Stage 1 ICA basis: {cache.model_id} (full head_dim)",
+        f"# Stage 1 ICA ({side}) basis: {cache.model_id} (full head_dim)",
         "",
         (
             f"Fitted on {len(even_idx)} even DCLM docs (T={cache.seq_len}, skip={skip}), evaluated on {len(odd_idx)} odd docs. "
             f"Wall time: {time.time() - t0:.1f}s."
         ),
         "",
-        "| layer, kv | rank | kurt native -> ICA | dims > 3 | |skew| native -> ICA | split-half |cos| (null) | iters |",
+        f"| layer, {head_tag} | rank | kurt native -> ICA | dims > 3 | |skew| native -> ICA | split-half |cos| (null) | iters |",
         "|---|---:|---|---:|---|---|---:|",
     ]
     for l, g in tasks:
         s = results[(l, g)]["stats"]
         md.append(
-            f"| L{l} kv{g} | {s['rank']} | {s['kurt_nat']:.2f} -> {s['kurt_ica']:.2f} | {s['kurt_gt3']} | "
+            f"| L{l} {head_tag}{g} | {s['rank']} | {s['kurt_nat']:.2f} -> {s['kurt_ica']:.2f} | {s['kurt_gt3']} | "
             f"{s['skew_nat']:.2f} -> {s['skew_ica']:.2f} | {s['split_half']:.2f} ({s['split_null']:.2f}) | {s['n_iter']} |"
         )
-    summary_path = SUMMARY / f"ica_{model_stem(cache.model_id)}.md"
+    summary_suffix = "" if side == "k" else "_q"
+    summary_path = SUMMARY / f"ica_{model_stem(cache.model_id)}{summary_suffix}.md"
     summary_path.write_text("\n".join(md) + "\n")
-    log(f"saved ICA basis to {out_path} and summary to {summary_path} ({time.time() - t0:.1f}s)")
+    log(f"saved ICA ({side}) basis to {out_path} and summary to {summary_path} ({time.time() - t0:.1f}s)")
     return out_path

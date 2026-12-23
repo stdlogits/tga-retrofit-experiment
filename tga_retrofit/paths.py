@@ -26,6 +26,10 @@ def ica_path(model_id: str, seq_len: int) -> Path:
     return ICA_DIR / f"{model_stem(model_id)}_T{seq_len}.pt"
 
 
+def q_ica_path(model_id: str, seq_len: int) -> Path:
+    return ICA_DIR / f"{model_stem(model_id)}_T{seq_len}_q.pt"
+
+
 def run_dir(model_id: str, name: str) -> Path:
     safe = name.replace(" ", "_").replace("/", "_")
     return RUNS / model_stem(model_id) / safe

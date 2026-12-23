@@ -2,12 +2,13 @@
 
 Depends strictly on the ``neuron_lens`` package (never on ``neuron-lens/scripts/``).
 
-Because canonical TGA absorbs the ICA basis directly into ``q_proj`` and ``k_proj`` (and folds key
-pinning stats into ``k_proj_frozen``/``k_bias_frozen``), each channel ``(layer, kv_head, c)`` IS a
-query neuron directly:
-- Its key read covector at attention input is row ``g*HD + c`` of ``k_proj`` (times ``γ_in``).
-- Its query read covector for head ``h`` is row ``h*HD + c`` of ``q_proj`` (times ``γ_in``).
-- Its per-query logit work is ``w_{h,t,c} = scale * q_{h,t,c} * (E_A[k_{g,.,c}] - mean_{s<=t} k_{g,.,c})``.
+In canonical sTGA (condition ``DB``), each key channel ``(layer, kv_head, c)`` is a one-sided key
+neuron (row ``g*HD + c`` of ``k_proj``) driven by query neurons ``(layer, head, a)`` (row
+``h*HD + a`` of ``q_proj``) through the bilinear routing matrix ``B_h[a, c]`` and static bias
+``q_sink[h, c]``:
+- Key logit work is ``w_{h,t,c} = scale * q_routed_{h,t,c} * (E_A[k_{g,.,c}] - mean_{s<=t} k_{g,.,c})``.
+- For each key unit ``c`` in its primary head ``h``, its primary driving query neuron is
+  ``a* = argmax_a (mean |u_{h,.,a}| * |B_h[a, c]|)`` with routing weight ``B_h[a*, c]``.
 """
 
 from __future__ import annotations
@@ -122,16 +123,29 @@ def collect_units(
         masks[l] = causal_mask(T, device, sliding_window=sp.sliding_window)
 
     buf = {
-        l: {"g": [], "w": [], "amax": [], "amass": [], "rate_sum": 0.0, "key_pr_sum": 0.0, "work_pr_sum": 0.0, "n": 0}
+        l: {
+            "g": [],
+            "w": [],
+            "amax": [],
+            "amass": [],
+            "u_abs_sum": torch.zeros(students[l].spec.q_heads, students[l].spec.head_dim, dtype=torch.float64),
+            "rate_sum": 0.0,
+            "q_rate_sum": 0.0,
+            "key_pr_sum": 0.0,
+            "work_pr_sum": 0.0,
+            "n": 0,
+        }
         for l in att_layers
     }
     n_pos = torch.arange(1, T + 1, device=device, dtype=torch.float32)[None, None, :, None]
     use_bf16_mm = compute_dtype in (torch.bfloat16, torch.float16) and device.type in ("cuda", "mps")
 
     def _observe(layer: int, x: Tensor, q: Tensor, k: Tensor, z: Tensor) -> None:
-        sp = students[layer].spec
+        st = students[layer]
+        sp = st.spec
         B = q.shape[0]
         KV, G, H, HD = sp.kv_heads, sp.gqa_groups, sp.q_heads, sp.head_dim
+        u, _, _, z_q, _ = st.qk_parts(x)
         qg = q.view(B, KV, G, T, HD)
         kg = k.unsqueeze(2)
         if use_bf16_mm:
@@ -151,10 +165,12 @@ def collect_units(
         o = buf[layer]
         o["g"].append(g_act[:, skip:].half().cpu())
         o["w"].append(w[:, :, skip:].transpose(1, 2).half().cpu())
+        o["u_abs_sum"] += u[:, :, skip:].abs().mean(dim=2).sum(dim=0).double().cpu()
         amass, amax = A[:, :, skip:].max(dim=-1)
         o["amax"].append(amax.transpose(1, 2).short().cpu())
         o["amass"].append(amass.transpose(1, 2).half().cpu())
         o["rate_sum"] += (z[:, skip:] > 0.0).float().mean().item() * B
+        o["q_rate_sum"] += (z_q[:, skip:] > 0.0).float().mean().item() * B
         o["key_pr_sum"] += pr_rows(k[:, :, skip:]).mean().item() * B
         o["work_pr_sum"] += pr_abs(w[:, :, skip:]).mean().item() * B
         o["n"] += B
@@ -178,8 +194,12 @@ def collect_units(
         amax_all = torch.cat(o["amax"], dim=0)
         amass_all = torch.cat(o["amass"], dim=0)
         n = max(1, o["n"])
+        u_abs_mean = (o["u_abs_sum"] / n).float()
+        bm_all = students[l].stacked_bilinear().detach().cpu()
+        sink_all = students[l].q_sink.detach().float().cpu()
         layer_summary[l] = {
             "rate": o["rate_sum"] / n,
+            "q_rate": o["q_rate_sum"] / n,
             "key_pr": o["key_pr_sum"] / n,
             "work_pr": o["work_pr_sum"] / n,
         }
@@ -192,12 +212,27 @@ def collect_units(
             work_total = work_per_head.sum(dim=0)
             work_share = work_total / work_total.sum().clamp_min(1e-12)
             best_h_loc = work_per_head.argmax(dim=0)
+            best_h_abs = kv * sp.gqa_groups + best_h_loc
+            best_q_unit = torch.zeros(sp.head_dim, dtype=torch.long)
+            best_b_val = torch.zeros(sp.head_dim, dtype=torch.float32)
+            best_sink_val = torch.zeros(sp.head_dim, dtype=torch.float32)
+            for c in range(sp.head_dim):
+                h_abs = int(best_h_abs[c])
+                edge_s = u_abs_mean[h_abs] * bm_all[h_abs, :, c].abs()
+                qa = int(edge_s.argmax().item())
+                best_q_unit[c] = qa
+                best_b_val[c] = bm_all[h_abs, qa, c]
+                best_sink_val[c] = sink_all[h_abs, c]
+
             fire_rate = (g_kv > 0.0).float().mean(dim=(0, 1))
             ranks = work_share.argsort(descending=True).argsort()
 
             unit_stats[(l, kv)] = {
                 "work_share": work_share.cpu(),
-                "best_head": (kv * sp.gqa_groups + best_h_loc).cpu(),
+                "best_head": best_h_abs.cpu(),
+                "best_q_unit": best_q_unit.cpu(),
+                "best_b_val": best_b_val.cpu(),
+                "best_sink_val": best_sink_val.cpu(),
                 "fire_rate": fire_rate.cpu(),
                 "rank": ranks.cpu(),
             }
@@ -218,7 +253,10 @@ def collect_units(
                     "layer": l,
                     "kv": kv,
                     "unit": c,
-                    "best_head": int(hs[int(best_h_loc[c])]),
+                    "best_head": int(best_h_abs[c]),
+                    "best_q_unit": int(best_q_unit[c]),
+                    "best_b_val": float(best_b_val[c]),
+                    "best_sink_val": float(best_sink_val[c]),
                     "work_share": float(work_share[c]),
                     "fire_rate": float(fire_rate[c]),
                     "top_keys": [{"doc": d, "pos": p, "val": v} for d, p, v in tkeys],
@@ -338,7 +376,8 @@ def read_units_through_lenses(
             for c in range(HD):
                 ik = kv * HD + c
                 h = int(us["best_head"][c])
-                iq = h * HD + c
+                qc = int(us["best_q_unit"][c])
+                iq = h * HD + qc
                 cos_k = _metric_cos(reads["trained", "key"]["row"][ik], reads["init", "key"]["row"][ik])
                 cos_q = _metric_cos(reads["trained", "query"]["row"][iq], reads["init", "query"]["row"][iq])
                 cos_kq = _metric_cos(reads["trained", "key"]["row"][ik], reads["trained", "query"]["row"][iq])
@@ -352,6 +391,9 @@ def read_units_through_lenses(
                     "kv": kv,
                     "unit": c,
                     "best_head": h,
+                    "best_q_unit": qc,
+                    "b_weight": float(us["best_b_val"][c]),
+                    "b_sink": float(us["best_sink_val"][c]),
                     "work_share": float(us["work_share"][c]),
                     "work_rank": int(us["rank"][c]),
                     "fire_rate": float(us["fire_rate"][c]),
@@ -413,24 +455,26 @@ def render_unit_cards(ckpt: dict, units_data: dict, lens_data: dict) -> str:
         f"# Stage 4 Unit Cards: {model_id} — `{cfg['run_name']}`",
         "",
         (
-            f"Frozen canonical pre-norm SiLU TGA (NoPE), {len(docs)} held-out DCLM docs. "
-            f"Each featured unit shows its S-lens & R-lens weight reads (trained vs. ICA init, with cosines in the residual "
-            f"metric), its top key firings `⟪ ⟫`, and its top attention events `⟦query⟧ → ⟪key⟫`."
+            f"Frozen canonical sTGA / condition `DB` (NoPE + pinned Q/K SiLU + Hyperball `B_h` + `b_sink`), "
+            f"{len(docs)} held-out DCLM docs. Each featured key unit shows its top driving query neuron `q_a` "
+            f"(with routing weight `B_h[a, c]` and `b_sink[h, c]`), S-lens & R-lens weight reads, top key "
+            f"firings `⟪ ⟫`, and top attention events `⟦query⟧ → ⟪key⟫`."
         ),
         "",
         "## Per-layer population summary (student forward pass)",
         "",
-        "| layer | firing rate (z > 0) | key PR | work PR |",
-        "|---|---:|---:|---:|",
+        "| layer | k firing rate | q firing rate | key PR | work PR |",
+        "|---|---:|---:|---:|---:|",
     ]
     for l in cfg["att_layers"]:
         s = units_data["layer_summary"][l]
-        L.append(f"| L{l} | {s['rate']:.3f} | {s['key_pr']:.1f} | {s['work_pr']:.1f} |")
+        L.append(f"| L{l} | {s['rate']:.3f} | {s['q_rate']:.3f} | {s['key_pr']:.1f} | {s['work_pr']:.1f} |")
 
     L += ["", "## Featured units (top by work share per KV head)", ""]
     cur_header = None
     for feat in units_data["featured"]:
         l, kv, c, h = feat["layer"], feat["kv"], feat["unit"], feat["best_head"]
+        qc, bv, sv = feat["best_q_unit"], feat["best_b_val"], feat["best_sink_val"]
         if (l, kv) != cur_header:
             cur_header = (l, kv)
             L += [f"### L{l} kv{kv}", ""]
@@ -441,7 +485,10 @@ def render_unit_cards(ckpt: dict, units_data: dict, lens_data: dict) -> str:
             else ""
         )
         L += [
-            f"#### L{l} kv{kv} c{c} (head h{h}) — work {feat['work_share']:.3f}, rate {feat['fire_rate']:.3f} | {cos_str}",
+            (
+                f"#### L{l} kv{kv} k{c} ← h{h} q{qc} (`B={bv:+.3f}`, `b_sink={sv:+.3f}`) — "
+                f"work {feat['work_share']:.3f}, rate {feat['fire_rate']:.3f} | {cos_str}"
+            ),
             "",
         ]
         if rd:

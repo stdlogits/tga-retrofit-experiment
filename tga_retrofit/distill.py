@@ -1,10 +1,10 @@
-"""Stage 3 — CUDA-optimized cached local distillation and evaluation for canonical TGA (NoPE).
+"""Stage 3 — CUDA-optimized cached local distillation and evaluation for canonical sTGA (condition DB, NoPE).
 
 Trains every target attention layer locally against the frozen teacher's attention probabilities
 ``KL(A_T || A_S)`` directly from ``TeacherCache`` using packed-bucket ``NorMuonH`` (Hyperball on
-``q_proj``/``k_proj``) + ``NAdam`` (on ``q_gain`` with fused ``q_gain > 0`` projection) under
-``pretrain-experiment``'s WSD+rsqrt schedule (2% warmup and ``1/sqrt(t)`` decay past 75% of
-``ref_steps``, plus 25% ``1 - sqrt(u)`` cooldown to 0).
+``q_proj``, ``k_proj``, and per-head ``q_bilinear``) + ``NAdam`` (on ``q_gain >= 1e-4``, ``q_sink``,
+and optional ``q_bias``) under ``pretrain-experiment``'s WSD+rsqrt schedule (2% warmup and
+``1/sqrt(t)`` decay past 75% of ``ref_steps``, plus 25% ``1 - sqrt(u)`` cooldown to 0).
 
 CUDA optimizations (RTX 4090 / H100):
 - Fused Triton causal Flash-Attention-KL forward + analytical backward kernel (skips upper triangle,
@@ -45,7 +45,7 @@ from .cache import (
 )
 from .kernels import flash_attn_kl, triton_available
 from .optim import build_optimizers, lr_multiplier, resolve_schedule, set_lr_multiplier
-from .paths import SUMMARY, ica_path, model_stem, run_dir
+from .paths import SUMMARY, ica_path, model_stem, q_ica_path, run_dir
 from .tga import PIN_MOMENTUM, TGALayer, rms_normalize
 
 DEFAULT_LR = 3e-2
@@ -134,6 +134,10 @@ def _student_qk_train_fn(
     q_gain: Tensor,
     pin_mean: Tensor,
     pin_var: Tensor,
+    q_pin_mean: Tensor,
+    q_pin_var: Tensor,
+    q_bilinear: Tensor,
+    q_sink: Tensor,
     q_heads: int,
     kv_heads: int,
     head_dim: int,
@@ -142,8 +146,18 @@ def _student_qk_train_fn(
 ) -> tuple[Tensor, Tensor]:
     B, T, _ = x.shape
     xm = x.to(q_proj.dtype)
+
     q_raw = F.linear(xm, q_proj, q_bias).view(B, T, q_heads, head_dim).float()
-    q = (rms_normalize(F.silu(q_raw), norm_eps) * q_gain).transpose(1, 2).contiguous()
+    q_flat = q_raw.reshape(-1, q_heads, head_dim)
+    q_bm = q_flat.mean(dim=0)
+    q_bv = q_flat.var(dim=0, unbiased=False)
+    with torch.no_grad():
+        q_pin_mean.mul_(1.0 - PIN_MOMENTUM).add_(q_bm, alpha=PIN_MOMENTUM)
+        q_pin_var.mul_(1.0 - PIN_MOMENTUM).add_(q_bv, alpha=PIN_MOMENTUM)
+    z_q = (q_raw - q_bm) * torch.rsqrt(q_bv + pin_eps)
+    u = rms_normalize(F.silu(z_q), norm_eps) * q_gain
+    q = (torch.einsum("bthd,hde->bthe", u, q_bilinear.float()) + q_sink).transpose(1, 2).contiguous()
+
     k_raw = F.linear(xm, k_proj).view(B, T, kv_heads, head_dim).float()
     flat = k_raw.reshape(-1, kv_heads, head_dim)
     bm = flat.mean(dim=0)
@@ -151,8 +165,8 @@ def _student_qk_train_fn(
     with torch.no_grad():
         pin_mean.mul_(1.0 - PIN_MOMENTUM).add_(bm, alpha=PIN_MOMENTUM)
         pin_var.mul_(1.0 - PIN_MOMENTUM).add_(bv, alpha=PIN_MOMENTUM)
-    z = (k_raw - bm) * torch.rsqrt(bv + pin_eps)
-    k = rms_normalize(F.silu(z), norm_eps).transpose(1, 2).contiguous()
+    z_k = (k_raw - bm) * torch.rsqrt(bv + pin_eps)
+    k = rms_normalize(F.silu(z_k), norm_eps).transpose(1, 2).contiguous()
     return q, k
 
 
@@ -190,6 +204,7 @@ def _layer_step_cuda(
             sp.q_norm_eps,
             sp.k_norm_eps,
         )
+    q_b = torch.stack(list(student.q_bilinear), dim=0)
     qs, ks = _compiled_student_qk(
         x,
         student.q_proj,
@@ -198,6 +213,10 @@ def _layer_step_cuda(
         student.q_gain,
         student.pin_mean,
         student.pin_var,
+        student.q_pin_mean,
+        student.q_pin_var,
+        q_b,
+        student.q_sink,
         sp.q_heads,
         sp.kv_heads,
         sp.head_dim,
@@ -231,13 +250,25 @@ def _layer_step_fallback(
 
 
 def _load_ica_bases(cache: TeacherCache) -> dict[int, list[dict[str, Tensor | int]]]:
-    """Load Stage 1 ICA basis dicts per layer and KV head."""
+    """Load Stage 1 K-ICA basis dicts per layer and KV head."""
     p = ica_path(cache.model_id, cache.seq_len)
     if not p.exists():
         raise FileNotFoundError(f"ICA basis not found at {p}; run `tga-retrofit ica` first")
     ica_data = torch.load(p, weights_only=False)["bases"]
     return {
         l: [dict(ica_data[(l, g)]) for g in range(cache.specs[l].kv_heads)]
+        for l in cache.att_layers
+    }
+
+
+def _load_q_ica_bases(cache: TeacherCache) -> dict[int, list[dict[str, Tensor | int]]]:
+    """Load Stage 1 Q-ICA basis dicts per layer and query head."""
+    p = q_ica_path(cache.model_id, cache.seq_len)
+    if not p.exists():
+        raise FileNotFoundError(f"Q-ICA basis not found at {p}; run `tga-retrofit ica` first")
+    ica_data = torch.load(p, weights_only=False)["bases"]
+    return {
+        l: [dict(ica_data[(l, h)]) for h in range(cache.specs[l].q_heads)]
         for l in cache.att_layers
     }
 
@@ -464,13 +495,13 @@ def distill(
     seed: int = 0,
     log=print,
 ) -> Path:
-    """Stages 2 + 3: absorb ICA into NoPE canonical TGA layers and locally distill."""
+    """Stages 2 + 3: absorb separate Q-ICA & K-ICA into NoPE canonical sTGA (condition DB) layers and locally distill."""
     device = torch.device(device_name) if device_name else default_device()
     configure_cuda(device)
     compute_dtype = default_dtype(device)
     effective_ref = steps if ref_steps is None else ref_steps
     warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=effective_ref)
-    name = run_name or f"tga_s{steps}"
+    name = run_name or f"stga_s{steps}"
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
     SUMMARY.mkdir(parents=True, exist_ok=True)
@@ -478,17 +509,19 @@ def distill(
     t0 = time.time()
     use_triton = device.type == "cuda" and triton_available()
     log(
-        f"=== Stage 2+3 Distill [Canonical TGA]: {cache.model_id} | run={name} | "
+        f"=== Stage 2+3 Distill [Canonical sTGA / DB (pinQ + b_sink + Q+K ICA)]: {cache.model_id} | run={name} | "
         f"lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
         f"B={batch_size} dtype={compute_dtype} dev={device} triton={use_triton} ==="
     )
 
-    bases = _load_ica_bases(cache)
+    k_bases = _load_ica_bases(cache)
+    q_bases = _load_q_ica_bases(cache)
     teachers: dict[int, TeacherAttention] = {}
     students: dict[int, TGALayer] = {}
     masks: dict[int, Tensor] = {}
     ropes: dict[int, tuple[Tensor | None, Tensor | None]] = {}
     init_weights: dict[int, tuple[Tensor, Tensor]] = {}
+    init_bilinear: dict[int, Tensor] = {}
 
     calib_batch = cache.calib_fit_indices[:16]
     for l in cache.att_layers:
@@ -496,12 +529,13 @@ def distill(
         masks[l] = causal_mask(cache.seq_len, device, sliding_window=sp.sliding_window)
         ropes[l] = cache.rope_on(l, device)
         ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=compute_dtype).to(device)
-        st = TGALayer.from_teacher_and_basis(sp, cache.teacher_weights[l], bases[l]).to(device)
+        st = TGALayer.from_teacher_and_basis(sp, cache.teacher_weights[l], q_bases[l], k_bases[l]).to(device)
         x_cal = cache.load_x(l, calib_batch, device=device)
         cal_info = st.calibrate_init(ta, x_cal, ropes[l][0], ropes[l][1], masks[l], cache.skip)
         teachers[l] = ta
         students[l] = st
         init_weights[l] = (st.q_proj.detach().float().clone(), st.k_proj.detach().float().clone())
+        init_bilinear[l] = st.stacked_bilinear().detach().cpu()
         log(
             f"  init L{l}: q_gain mean={cal_info['mean_q_gain']:.2f} "
             f"[{cal_info['min_q_gain']:.2f}, {cal_info['max_q_gain']:.2f}]"
@@ -735,6 +769,7 @@ def distill(
         "layers": {l: students[l].export_state() for l in cache.att_layers},
         "init_q_proj": {l: init_weights[l][0].cpu() for l in cache.att_layers},
         "init_k_proj": {l: init_weights[l][1].cpu() for l in cache.att_layers},
+        "init_q_bilinear": init_bilinear,
         "metrics": metrics,
     }
     ckpt_path = out_dir / "checkpoint.pt"
@@ -752,11 +787,11 @@ def distill(
 def _format_distill_report(m: dict, att_layers: list[int]) -> str:
     cfg = m["config"]
     lines = [
-        f"# TGA Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
+        f"# sTGA Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
         "",
         (
-            f"Canonical TGA (NoPE + unpinned pre-norm Q SiLU with `q_gain > 0` + pinned pre-norm K SiLU, "
-            f"ICA absorbed into `W_q`/`W_k`). `NorMuonH` + `NAdam` (`lr={cfg['lr']:g}`, "
+            f"Canonical sTGA / condition `DB` (NoPE + pinned pre-norm Q & K SiLU + per-head Hyperball `B_h` + `q_sink`, "
+            f"initialized from separate Q-ICA & K-ICA). `NorMuonH` + `NAdam` (`lr={cfg['lr']:g}`, "
             f"WSD+rsqrt `ref={cfg['ref_steps']}`, `flat={cfg['flat_step']}`), "
             f"`{cfg['steps']}` local steps × batch `{cfg['batch_size']}` ({m['train_secs']:.1f}s, {m['ms_per_step']:.1f} ms/step)."
         ),
