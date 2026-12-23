@@ -144,7 +144,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.cmd == "ica":
         cache = TeacherCache(cdir)
-        fit_model_ica(cache, side="both", device_name=args.device, overwrite=args.overwrite)
+        fit_model_ica(cache, device_name=args.device, overwrite=args.overwrite)
         return
 
     if args.cmd == "distill":
@@ -193,7 +193,7 @@ def main(argv: list[str] | None = None) -> None:
             overwrite=args.overwrite,
         )
         cache = TeacherCache(cdir)
-        fit_model_ica(cache, side="both", device_name=args.device, overwrite=args.overwrite)
+        fit_model_ica(cache, device_name=args.device, overwrite=args.overwrite)
         ckpt_path = distill(
             cache,
             run_name=args.name,

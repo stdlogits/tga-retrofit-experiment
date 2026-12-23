@@ -126,7 +126,9 @@ def test_stga_freeze_roundtrip_and_hyperball():
             m = torch.eye(sp.head_dim) + 0.1 * torch.randn(sp.head_dim, sp.head_dim)
             bh.copy_(m * (math.sqrt(sp.head_dim) / m.norm()))
 
-    # Verify Hyperball preservation on B_h during NorMuonH step
+    # Verify Hyperball preservation on B_h and q_gain >= Q_GAIN_MIN clamp during optimizer step
+    with torch.no_grad():
+        layer.q_gain[0, 0] = -1.0
     opts = build_optimizers({3: layer}, lr=0.05)
     x = torch.randn(2, 20, sp.d_model)
     mask = causal_mask(20, x.device)
@@ -135,6 +137,7 @@ def test_stga_freeze_roundtrip_and_hyperball():
     lp.pow(2).mean().backward()
     for opt in opts:
         opt.step()
+    assert (layer.q_gain >= Q_GAIN_MIN).all()
     for bh in layer.q_bilinear:
         assert abs(bh.detach().norm().item() - math.sqrt(sp.head_dim)) < 1e-4
 
@@ -156,14 +159,3 @@ def test_stga_freeze_roundtrip_and_hyperball():
     assert (q1 - q2).abs().max().item() < 1e-6
     assert (k1 - k2).abs().max().item() < 1e-6
     assert (lp1 - lp2).abs().max().item() < 1e-6
-
-
-def test_clamp_positive_q_gain():
-    sp = _tiny_spec()
-    layer = TGALayer(sp)
-    with torch.no_grad():
-        layer.q_gain.copy_(torch.linspace(-3.0, 3.0, layer.q_gain.numel()).view_as(layer.q_gain))
-    layer.clamp_positive_q_gain()
-    assert (layer.q_gain > 0).all()
-    assert abs(layer.q_gain.min().item() - Q_GAIN_MIN) < 1e-8
-    assert abs(layer.q_gain.max().item() - 3.0) < 1e-6

@@ -1,13 +1,14 @@
 # Findings
 
 Measured results for retrofitting **Split Triply Gated Attention (sTGA, condition `DB`)** — NoPE + pinned pre-norm Q/K
-SiLU + per-head Hyperball bilinear routing `B_h` + static query bias `b_sink`, initialized from separate Q-ICA and K-ICA
+SiLU + per-head Hyperball bilinear routing `B_h` + static query bias `q_sink`, initialized from separate Q-ICA and K-ICA
 bases — into pretrained transformers.
 
-Sections 1–8 preserve the empirical progression to diagonal TGA (`S`, unpinned Q + pinned K); Sections 9–10 audit
-blind legibility and channel usage; Sections 11–15 explore the pole-split branch; Section 16 develops and ratifies
-**canonical sTGA (`DB`, `pinQ + b_sink + Q+K ICA`)** as the sole architecture on `main`, pruning obsolete diagonal-`S`
-and ablation dials.
+Section 16 documents the ratified canonical sTGA (`DB`) architecture and its escape/initialization ablations. Sections
+1–15 preserve the historical empirical progression that led here (post-norm baseline → DGA `s` → diagonal TGA `S` →
+blind legibility & channel census → pole-split experiments); obsolete code paths and non-canonical summary files from
+those earlier stages have been pruned from `main`, leaving only the canonical sTGA pipeline and canonical summaries in
+`data/summary/` (`ica_*.md`, `distill_*_stga_s*.md`, `cards_*_stga_s*.md`, `stga_*.md`).
 
 ---
 
@@ -1049,4 +1050,10 @@ Per-layer `stga_pinq_sink_s2000` KL on Qwen3.5-2B vs. canonical `S` (`tga_canon_
 
 ### 16.4 Ratification
 
-Because diagonal `S` did not beat unretrofitted Stage 1 ICA on blind legibility (§9) and suffered from unpinned query drift, high `q_gain` tails, and forced 1-to-1 channel coupling, **`sTGA + pinQ + b_sink` with separate Q-ICA and K-ICA initialization (`SiLU`, `lr = 0.03`, `NorMuonH` Hyperball on `W_q`, `W_k`, `B_h`, `NAdam` on `q_gain >= 1e-4` and `q_sink`) is ratified as the sole canonical architecture on `main`**, replacing diagonal `S` and pruning the temporary ablation flags (`--bilinear`, `--pin-q`, `--b-sink`, `--act`, `--qk-ica`).
+Because diagonal `S` did not beat unretrofitted Stage 1 ICA on blind legibility (§9) and suffered from unpinned query
+drift, high `q_gain` tails, and forced 1-to-1 channel coupling, **canonical sTGA (`DB`: pinned Q/K SiLU + Hyperball
+`B_h` + `q_sink`, initialized from separate Q-ICA and K-ICA, `lr = 0.03`, `NorMuonH` on `W_q`/`W_k`/`B_h` + `NAdam` on
+`q_gain >= 1e-4` and `q_sink`)** is ratified as the sole path on `main`. Legacy scripts (`tga_retrofit/blind.py`,
+`analysis/channel_census/`), ablation knobs, and non-canonical summary files are pruned from `main`, with the canonical
+summaries kept as `data/summary/distill_{olmicro-810m-base_stga_s4000,qwen3.5-2b_stga_s2000}.md` and
+`data/summary/cards_{olmicro-810m-base_stga_s4000,qwen3.5-2b_stga_s2000}.md`.

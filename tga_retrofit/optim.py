@@ -1,13 +1,15 @@
-"""NorMuonH (Hyperball) + NAdam optimizer stack and WSD+rsqrt schedule for canonical TGA retrofitting.
+"""NorMuonH (Hyperball) + NAdam optimizer stack and WSD+rsqrt schedule for canonical sTGA retrofitting.
 
 Matches ``pretrain-experiment``'s authoritative recipe:
-- ``NorMuonH`` updates the 2D attention projection matrices (``q_proj``, ``k_proj``) in packed shape
-  buckets: Nesterov momentum, quintic Newton-Schulz orthogonalization (BF16 Tensor Cores on CUDA),
-  longer-axis second-moment adaptation, spectral-norm scaling, and exact FP32 Hyperball retraction
-  onto each matrix's initial Frobenius sphere.
-- ``NAdam`` updates 1D/elementwise gains and biases (``q_gain``, optional ``q_bias``) in packed
-  shape buckets with constant-momentum Nesterov Adam (``momentum=0.95, beta2=0.95``), fusing the
-  canonical ``q_gain >= Q_GAIN_MIN`` positivity projection directly into the compiled kernel.
+- ``NorMuonH`` updates the 2D attention matrices (``q_proj``, ``k_proj``, and per-head
+  ``q_bilinear``) in packed shape buckets: Nesterov momentum, quintic Newton-Schulz
+  orthogonalization (BF16 Tensor Cores on CUDA), longer-axis second-moment adaptation,
+  spectral-norm scaling, and exact FP32 Hyperball retraction onto each matrix's initial
+  Frobenius sphere.
+- ``NAdam`` updates elementwise gains and biases (``q_gain``, ``q_sink``, optional ``q_bias``)
+  in packed shape buckets with constant-momentum Nesterov Adam (``momentum=0.95, beta2=0.95``),
+  fusing the canonical ``q_gain >= Q_GAIN_MIN`` positivity projection directly into the compiled
+  kernel.
 - Schedule (``lr_multiplier``): ``2%`` linear warmup of a fixed reference horizon ``ref_steps``,
   flat through ``75%`` of ``ref_steps``, ``1/sqrt(t)`` extended-stable decay past ``75%`` of
   ``ref_steps``, and ``1 - sqrt(u)`` cooldown to ``0`` over the final ``25%`` of ``total_steps``.

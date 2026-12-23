@@ -247,11 +247,6 @@ class TGALayer(nn.Module):
         for bh in self.q_bilinear:
             bh.data = bh.data.to(dtype)
 
-    @torch.no_grad()
-    def clamp_positive_q_gain(self, min_val: float = Q_GAIN_MIN) -> None:
-        """Project ``q_gain`` onto ``[min_val, +inf)`` to keep every channel gain strictly positive."""
-        self.q_gain.data.clamp_min_(min_val)
-
     def _pin_stats(self, raw: Tensor, mean: Tensor, var: Tensor) -> Tensor:
         """Standardize ``raw`` ``[B, T, heads, HD]`` in FP32 with gradients through batch stats during training."""
         rf = raw.float()

@@ -328,6 +328,7 @@ def evaluate_local(
     ropes: dict[int, tuple[Tensor | None, Tensor | None]],
     init_weights: dict[int, tuple[Tensor, Tensor]],
     *,
+    init_bilinear: dict[int, Tensor] | None = None,
     layers: list[int] | None = None,
     n_eval: int = DEFAULT_N_EVAL_LAYER,
     batch_size: int = 8,
@@ -342,7 +343,18 @@ def evaluate_local(
         students[l].eval()
 
     acc = {
-        l: {"kl": 0.0, "pass": 0.0, "zmean": 0.0, "zstd": 0.0, "key_pr": 0.0, "work_pr": 0.0, "n": 0}
+        l: {
+            "kl": 0.0,
+            "pass": 0.0,
+            "q_pass": 0.0,
+            "zmean": 0.0,
+            "zstd": 0.0,
+            "q_pr": 0.0,
+            "key_pr": 0.0,
+            "work_pr": 0.0,
+            "sink_e": 0.0,
+            "n": 0,
+        }
         for l in eval_layers
     }
     for start in range(0, len(eval_idx), batch_size):
@@ -353,19 +365,29 @@ def evaluate_local(
             x = cache.load_x(l, batch, device=device)
             cos, sin = ropes[l]
             lp_t, _, _ = teachers[l].attn_logp(x, cos, sin, masks[l])
-            lp_s, q_s, k_s, z_s = student.attn_logp(x, masks[l], return_all=True)
+            u_s, q_s, k_s, zq_s, zk_s = student.qk_parts(x)
+            sp = student.spec
+            B, H, T, HD = q_s.shape
+            KV, G = sp.kv_heads, sp.gqa_groups
+            logits = torch.matmul(q_s.view(B, KV, G, T, HD), k_s.unsqueeze(2).transpose(-1, -2)).reshape(B, H, T, T) * sp.scaling
+            lp_s = logits.masked_fill(~masks[l], -1e9).log_softmax(dim=-1)
             a = acc[l]
             a["kl"] += kl_rows(lp_t, lp_s)[..., skip:].mean().item() * bs
-            zv = z_s[:, skip:]
+            zv = zk_s[:, skip:]
             a["pass"] += (zv > 0.0).float().mean().item() * bs
+            a["q_pass"] += (zq_s[:, skip:] > 0.0).float().mean().item() * bs
             a["zmean"] += zv.mean().item() * bs
             a["zstd"] += zv.std().item() * bs
+            a["q_pr"] += pr_rows(u_s[:, :, skip:]).mean().item() * bs
             a["key_pr"] += pr_rows(k_s[:, :, skip:]).mean().item() * bs
-            a["work_pr"] += tga_work_pr(lp_s, q_s, k_s, student.spec.scaling, skip) * bs
+            a["work_pr"] += tga_work_pr(lp_s, q_s, k_s, sp.scaling, skip) * bs
+            sink_sq = student.q_sink.detach().float().pow(2).sum(dim=-1)
+            tot_sq = q_s[:, :, skip:].pow(2).sum(dim=-1).mean(dim=(0, 2)).clamp_min(1e-12)
+            a["sink_e"] += (sink_sq / tot_sq).mean().item() * bs
             a["n"] += bs
 
     layer_metrics = {}
-    dq_sum, dk_sum = 0.0, 0.0
+    dq_sum, dk_sum, db_sum = 0.0, 0.0, 0.0
     for l in eval_layers:
         student = students[l]
         a = acc[l]
@@ -373,17 +395,27 @@ def evaluate_local(
         wq0, wk0 = init_weights[l]
         dq = ((student.q_proj.detach().float() - wq0).norm() / wq0.norm().clamp_min(1e-12)).item()
         dk = ((student.k_proj.detach().float() - wk0).norm() / wk0.norm().clamp_min(1e-12)).item()
+        db = 0.0
+        if init_bilinear is not None and l in init_bilinear:
+            b0 = init_bilinear[l].to(device=device, dtype=torch.float32)
+            bm = student.stacked_bilinear().detach()
+            db = ((bm - b0).norm() / b0.norm().clamp_min(1e-12)).item()
         dq_sum += dq
         dk_sum += dk
+        db_sum += db
         layer_metrics[l] = {
             "kl": a["kl"] / n,
             "pass": a["pass"] / n,
+            "q_pass": a["q_pass"] / n,
             "zmean": a["zmean"] / n,
             "zstd": a["zstd"] / n,
+            "q_pr": a["q_pr"] / n,
             "key_pr": a["key_pr"] / n,
             "work_pr": a["work_pr"] / n,
+            "sink_e": a["sink_e"] / n,
             "dWq": dq,
             "dWk": dk,
+            "dB": db,
         }
 
     for l, st in was_training.items():
@@ -393,6 +425,7 @@ def evaluate_local(
         "mean_layer_kl": sum(m["kl"] for m in layer_metrics.values()) / len(layer_metrics),
         "dWq": dq_sum / len(layer_metrics),
         "dWk": dk_sum / len(layer_metrics),
+        "dB": db_sum / len(layer_metrics),
         "layers": layer_metrics,
     }
 
@@ -548,6 +581,7 @@ def distill(
         masks,
         ropes,
         init_weights,
+        init_bilinear=init_bilinear,
         n_eval=n_eval_layer,
         batch_size=max(batch_size, 8),
         device=device,
@@ -694,6 +728,7 @@ def distill(
         masks,
         ropes,
         init_weights,
+        init_bilinear=init_bilinear,
         n_eval=n_eval_layer,
         batch_size=max(batch_size, 8),
         device=device,
@@ -708,6 +743,7 @@ def distill(
         masks,
         ropes,
         init_weights,
+        init_bilinear=init_bilinear,
         n_eval=n_eval_layer,
         batch_size=max(batch_size, 8),
         device=device,
@@ -798,8 +834,8 @@ def _format_distill_report(m: dict, att_layers: list[int]) -> str:
         "",
         "## Summary",
         "",
-        "| stage | e2e KL | e2e Δloss | mean layer KL | ‖ΔWq‖/‖Wq‖ | ‖ΔWk‖/‖Wk‖ |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| stage | e2e KL | e2e Δloss | mean layer KL | ‖ΔWq‖/‖Wq‖ | ‖ΔWk‖/‖Wk‖ | ‖ΔB‖/‖B‖ |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for label, loc_k, e2e_k in (
         ("untrained (init)", "init_local", "init_e2e"),
@@ -812,24 +848,24 @@ def _format_distill_report(m: dict, att_layers: list[int]) -> str:
         edl = f"{e2e['dloss']:+.4f}" if e2e else "—"
         dw = m["final_local"] if loc_k == "frozen_local" else loc
         lines.append(
-            f"| {label} | {ekl} | {edl} | {loc['mean_layer_kl']:.4f} | {dw['dWq']:.3f} | {dw['dWk']:.3f} |"
+            f"| {label} | {ekl} | {edl} | {loc['mean_layer_kl']:.4f} | {dw['dWq']:.3f} | {dw['dWk']:.3f} | {dw['dB']:.3f} |"
         )
 
     lines += [
         "",
         "## Per-layer metrics (frozen exported model)",
         "",
-        "| layer | init KL -> final KL | pass rate | z mean / std | key PR | work PR | ‖ΔWq‖ | ‖ΔWk‖ |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| layer | init KL -> final KL | q / k pass | q / k PR | work PR | sink E | ‖ΔWq‖ / ‖ΔWk‖ / ‖ΔB‖ |",
+        "|---|---:|---|---|---:|---:|---|",
     ]
     for l in att_layers:
         a0 = m["init_local"]["layers"][l]
         a1 = m["frozen_local"]["layers"][l]
         ad = m["final_local"]["layers"][l]
         lines.append(
-            f"| L{l} | {a0['kl']:.4f} -> {a1['kl']:.4f} | {a1['pass']:.3f} | "
-            f"{a1['zmean']:+.2f} / {a1['zstd']:.2f} | {a1['key_pr']:.1f} | {a1['work_pr']:.1f} | "
-            f"{ad['dWq']:.3f} | {ad['dWk']:.3f} |"
+            f"| L{l} | {a0['kl']:.4f} -> {a1['kl']:.4f} | {a1['q_pass']:.3f} / {a1['pass']:.3f} | "
+            f"{a1['q_pr']:.1f} / {a1['key_pr']:.1f} | {a1['work_pr']:.1f} | {a1['sink_e']*100:.1f}% | "
+            f"{ad['dWq']:.3f} / {ad['dWk']:.3f} / {ad['dB']:.3f} |"
         )
     lines.append("")
     return "\n".join(lines)

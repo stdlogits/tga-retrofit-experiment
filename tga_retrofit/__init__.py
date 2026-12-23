@@ -1,4 +1,4 @@
-"""Canonical Triply Gated Attention (TGA) retrofitting built on neuron-lens."""
+"""Canonical Split Triply Gated Attention (sTGA, condition DB) retrofitting built on neuron-lens."""
 
 from __future__ import annotations
 

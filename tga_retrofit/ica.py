@@ -265,7 +265,6 @@ def _whitened_random_null(pca_e: dict, pca_o: dict) -> float:
 def fit_model_ica(
     cache: TeacherCache,
     *,
-    side: str = "both",
     rank_tol: float = 1e-4,
     max_iter: int = 400,
     tol: float = 1e-4,
@@ -273,36 +272,47 @@ def fit_model_ica(
     device_name: str | None = None,
     overwrite: bool = False,
     log=print,
-) -> Path | tuple[Path, Path]:
-    """Stage 1: fit full-head post-norm ``logcosh`` FastICA for keys (``side='k'``), queries
-    (``side='q'``), or both (default ``side='both'`` for canonical sTGA)."""
-    if side == "both":
-        kp = fit_model_ica(
-            cache,
-            side="k",
-            rank_tol=rank_tol,
-            max_iter=max_iter,
-            tol=tol,
-            workers=workers,
-            device_name=device_name,
-            overwrite=overwrite,
-            log=log,
-        )
-        qp = fit_model_ica(
-            cache,
-            side="q",
-            rank_tol=rank_tol,
-            max_iter=max_iter,
-            tol=tol,
-            workers=workers,
-            device_name=device_name,
-            overwrite=overwrite,
-            log=log,
-        )
-        assert isinstance(kp, Path) and isinstance(qp, Path)
-        return kp, qp
+) -> tuple[Path, Path]:
+    """Stage 1: fit full-head post-norm ``logcosh`` FastICA for both keys and queries."""
+    kp = _fit_model_ica_side(
+        cache,
+        side="k",
+        rank_tol=rank_tol,
+        max_iter=max_iter,
+        tol=tol,
+        workers=workers,
+        device_name=device_name,
+        overwrite=overwrite,
+        log=log,
+    )
+    qp = _fit_model_ica_side(
+        cache,
+        side="q",
+        rank_tol=rank_tol,
+        max_iter=max_iter,
+        tol=tol,
+        workers=workers,
+        device_name=device_name,
+        overwrite=overwrite,
+        log=log,
+    )
+    return kp, qp
+
+
+def _fit_model_ica_side(
+    cache: TeacherCache,
+    *,
+    side: str,
+    rank_tol: float = 1e-4,
+    max_iter: int = 400,
+    tol: float = 1e-4,
+    workers: int = 6,
+    device_name: str | None = None,
+    overwrite: bool = False,
+    log=print,
+) -> Path:
     if side not in ("k", "q"):
-        raise ValueError(f"side must be 'k', 'q', or 'both', got {side!r}")
+        raise ValueError(f"side must be 'k' or 'q', got {side!r}")
     out_path = ica_path(cache.model_id, cache.seq_len) if side == "k" else q_ica_path(cache.model_id, cache.seq_len)
     if out_path.exists() and not overwrite:
         log(f"ICA ({side}) basis already present at {out_path}; pass --overwrite to refit")
