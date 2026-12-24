@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "tga-retrofit-experiment"
 version = "0.1.0"
-description = "Retrofitting canonical Split Triply Gated Attention (sTGA, condition DB: NoPE + pinned Q/K SiLU + Hyperball B_h + b_sink) into pretrained transformers."
+description = "Retrofitting canonical Bilinear Triply Gated Attention (bTGA, condition DB: NoPE + pinned Q/K SiLU + Hyperball B_h + b_sink) into pretrained transformers."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

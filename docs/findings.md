@@ -1,14 +1,14 @@
 # Findings
 
-Measured results for retrofitting **Split Triply Gated Attention (sTGA, condition `DB`)** — NoPE + pinned pre-norm Q/K
+Measured results for retrofitting **Bilinear Triply Gated Attention (bTGA, condition `DB`)** — NoPE + pinned pre-norm Q/K
 SiLU + per-head Hyperball bilinear routing `B_h` + static query bias `q_sink`, initialized from separate Q-ICA and K-ICA
 bases — into pretrained transformers.
 
-Section 16 documents the ratified canonical sTGA (`DB`) architecture and its escape/initialization ablations. Sections
+Section 16 documents the ratified canonical bTGA (`DB`) architecture and its escape/initialization ablations. Sections
 1–15 preserve the historical empirical progression that led here (post-norm baseline → DGA `s` → diagonal TGA `S` →
 blind legibility & channel census → pole-split experiments); obsolete code paths and non-canonical summary files from
-those earlier stages have been pruned from `main`, leaving only the canonical sTGA pipeline and canonical summaries in
-`data/summary/` (`ica_*.md`, `distill_*_stga_s*.md`, `cards_*_stga_s*.md`, `stga_*.md`).
+those earlier stages have been pruned from `main`, leaving only the canonical bTGA pipeline and canonical summaries in
+`data/summary/` (`ica_*.md`, `distill_*_btga_s*.md`, `cards_*_btga_s*.md`, `btga_*.md`).
 
 ---
 
@@ -986,7 +986,7 @@ At λ = 1 the two decoders match (layer KL .102 learned, .105 fixed).
 
 ---
 
-## 16. Split-TGA / bilinear QK routing (condition `DB` / sTGA)
+## 16. Bilinear TGA (condition `DB` / bTGA)
 
 *Adding `pretrain-experiment` condition `DB`'s per-query-head bilinear routing matrix $B_h \in \mathbb{R}^{d \times d}$
 (Hyperball sphere of radius $\sqrt{d}$, trained by `NorMuonH` with `q_proj`/`k_proj`) between gated query neurons
@@ -994,15 +994,14 @@ $u_h = \operatorname{rms\_normalize}(\operatorname{act}(z_{q,h})) \odot g_h$ ($g
 neurons $v_g = \operatorname{rms\_normalize}(\operatorname{act}(z_{k,g}))$, so SDPA receives
 $\tilde{q}_h = u_h B_h$ (or $u_h B_h + b_{\text{sink},h}$ with a learnable per-head static query bias
 $b_{\text{sink},h} \in \mathbb{R}^d$ trained by `NAdam`). Because $\tilde{q}_h$ has standard shape `[B, H, T, HD]`,
-sTGA uses the same Triton fused causal Flash-Attention-KL kernel at full speed and leaves the KV cache unchanged.
+bTGA uses the same Triton fused causal Flash-Attention-KL kernel at full speed and leaves the KV cache unchanged.
 Tested across `allenai/olmicro-810m-base` (`4k × B = 16`, `ref = 2k`, native NoPE, `G = 2`, `HD = 128`) and
 `Qwen/Qwen3.5-2B` (`2k × B = 16`, `ref = 2k`, partial RoPE → NoPE, `G = 4`, `HD = 256`), varying query pinning
 (`--pin-q`, folded cleanly at `freeze()`), `--b-sink`, activation (`silu` vs. `relu`), and Stage 1 initialization
 (shared K-ICA with $B_h = I$ vs. separate per-head Q-ICA and K-ICA with exact linear-logit init
 $B_h \propto \operatorname{diag}(s_Q\tau_Q) W_Q^{-\top} W_K^{-1} \operatorname{diag}(s_K\tau_K)$,
-$b_{\text{sink},h} \propto \mu_Q^\top W_K^{-1} \operatorname{diag}(s_K\tau_K)$). Code on the `stga` branch
-(`--bilinear`, `--pin-q`, `--b-sink`, `--act`, `--qk-ica`, `ica --queries`, `analysis/stga/analyze.py`); full audits
-and edge cards in `data/summary/stga_{olmicro-810m-base,qwen3.5-2b}.{md,json}` and `data/summary/cards_*_stga_*.md`.*
+$b_{\text{sink},h} \propto \mu_Q^\top W_K^{-1} \operatorname{diag}(s_K\tau_K)$). Audits and canonical edge cards are
+in `data/summary/btga_{olmicro-810m-base,qwen3.5-2b}.md` and `data/summary/cards_*_btga_*.md` (`analysis/btga/analyze.py`).*
 
 ### 16.1 Olmicro-810M-base (`4k × B = 16`, `ref = 2k`, `lr = 0.03` unless noted; 32-doc audit, 64-doc e2e)
 
@@ -1046,14 +1045,14 @@ Per-layer `stga_pinq_sink_s2000` KL on Qwen3.5-2B vs. canonical `S` (`tga_canon_
    - Separate **Q+K ICA (`qkICA`)** matches K-ICA fidelity (`.0056` Olmicro, `.0109` Qwen), gives slightly higher Q and K kurtosis (`3.02 / 3.53` and `3.87 / 4.37`) and `0/24` / `0/12` twins, and recovers the same semantic/orthographic edges off-diagonal (`diag_E = 0.4–0.8%`, e.g. Olmicro L4 `q76→k105` `B=+0.92` `L/l`, `q50→k108` `B=+0.88` `S/s`, L14 `q47→k37` `B=+0.56` digits → space-before-number). However, starting $B_h$ from the dense cross-basis matrix $W_Q^{-\top} W_K^{-1}$ leaves $B_h$ ~1.5× denser after distillation (`row PR 25.7` vs. `16.8` on Olmicro; `56.4` vs. `36.8` on Qwen) than K-ICA's $B_h = I$ start.
    - By eye (`cards_olmicro-810m-base_stga_pinq_sink_s4000.md`, `_relu_`, `_qkica_`; `cards_qwen3.5-2b_stga_pinq_sink_s2000.md`), top edges and S/R lens reads are sharp on both diagonal matches (Olmicro L4 orthographic `S/L/F/R/O/A`; L9 `q127→k127` institutions, `q97→k97` nations/cities; L14 `q120→k120` hospitals/infrastructure, `q56→k56` crime/illegal, `q34→k34` line-end → `⏎⏎`, `q37→k37` copula/comparative → predicate adjectives; Qwen L11 `q248→k248` nations/world, L15 `q140→k140` rare entity recall `Vitamin B → Pellagra`, L19 `q78→k78` rare subwords `ymca`/`Centipede`, L23 `q239→k239` epistemic verbs `understand → know/aware`) and cross-channel routing (Olmicro L4 `q47→k73` `.` → `.⏎⏎`, `q88→k11` `schedule·events → meetings·afternoon·traffic`, L14 `q33→k66` `by·acknowledgement to` → proper names, `q124→k71` `has/could → be/been`; Qwen L11 `q181→k42` `⏎⏎ → The`, L15 `q56→k84` subject → auxiliary `had/have/were/will`), while `b_sink` cleanly absorbs L9's document-start sink (`h13/h12 k110`, `A0 = 0.80–0.95`).
 
-   Limits: two hybrid models (no full-RoPE dense model or high-head-count MHA like Olmo-Hybrid-7B yet), one seed per config, 32-doc local audit, card reads from top edges by one reader, and **no §9 blind legibility test on random units yet** (so whether `sTGA + pinQ + b_sink` beats canonical `S` or closes the gap to unretrofitted Stage 1 ICA on random units remains open).
+   Limits: two hybrid models (no full-RoPE dense model or high-head-count MHA like Olmo-Hybrid-7B yet), one seed per config, 32-doc local audit, card reads from top edges by one reader, and **no §9 blind legibility test on random units yet** (so whether `bTGA + pinQ + b_sink` beats canonical `S` or closes the gap to unretrofitted Stage 1 ICA on random units remains open).
 
 ### 16.4 Ratification
 
 Because diagonal `S` did not beat unretrofitted Stage 1 ICA on blind legibility (§9) and suffered from unpinned query
-drift, high `q_gain` tails, and forced 1-to-1 channel coupling, **canonical sTGA (`DB`: pinned Q/K SiLU + Hyperball
+drift, high `q_gain` tails, and forced 1-to-1 channel coupling, **canonical bTGA (`DB`: pinned Q/K SiLU + Hyperball
 `B_h` + `q_sink`, initialized from separate Q-ICA and K-ICA, `lr = 0.03`, `NorMuonH` on `W_q`/`W_k`/`B_h` + `NAdam` on
 `q_gain >= 1e-4` and `q_sink`)** is ratified as the sole path on `main`. Legacy scripts (`tga_retrofit/blind.py`,
 `analysis/channel_census/`), ablation knobs, and non-canonical summary files are pruned from `main`, with the canonical
-summaries kept as `data/summary/distill_{olmicro-810m-base_stga_s4000,qwen3.5-2b_stga_s2000}.md` and
-`data/summary/cards_{olmicro-810m-base_stga_s4000,qwen3.5-2b_stga_s2000}.md`.
+summaries kept as `data/summary/distill_{olmicro-810m-base_btga_s4000,qwen3.5-2b_btga_s2000}.md` and
+`data/summary/cards_{olmicro-810m-base_btga_s4000,qwen3.5-2b_btga_s2000}.md`.

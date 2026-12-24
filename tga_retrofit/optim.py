@@ -1,4 +1,4 @@
-"""NorMuonH (Hyperball) + NAdam optimizer stack and WSD+rsqrt schedule for canonical sTGA retrofitting.
+"""NorMuonH (Hyperball) + NAdam optimizer stack and WSD+rsqrt schedule for canonical bTGA retrofitting.
 
 Matches ``pretrain-experiment``'s authoritative recipe:
 - ``NorMuonH`` updates the 2D attention matrices (``q_proj``, ``k_proj``, and per-head

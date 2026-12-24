@@ -1,4 +1,4 @@
-# sTGA (condition DB) Audit: Qwen/Qwen3.5-2B
+# bTGA (condition DB) Audit: Qwen/Qwen3.5-2B
 
 ## 1. Fidelity and Escape Audit
 

@@ -1,12 +1,12 @@
 # AGENTS.md
 
-Notes for coding agents and contributors. [README.md](README.md) explains the canonical sTGA architecture and usage;
+Notes for coding agents and contributors. [README.md](README.md) explains the canonical bTGA architecture and usage;
 [docs/findings.md](docs/findings.md) records the measured experimental history.
 
 ## What this is
 
-A standalone experiment repository (`stdlogits/tga-retrofit-experiment`) for retrofitting canonical **Split Triply
-Gated Attention (sTGA, `pretrain-experiment` condition `DB`)** into pretrained transformers: NoPE + pinned pre-norm
+A standalone experiment repository (`stdlogits/tga-retrofit-experiment`) for retrofitting canonical **Bilinear Triply
+Gated Attention (bTGA, `pretrain-experiment` condition `DB`)** into pretrained transformers: NoPE + pinned pre-norm
 SiLU on both queries (`q_gain >= 1e-4`) and keys + per-head Hyperball bilinear routing `B_h` + static per-head query
 bias `q_sink`, initialized from separate Q-ICA and K-ICA bases.
 
@@ -36,7 +36,7 @@ The four-stage pipeline (`tga-retrofit`, or `python -m tga_retrofit`):
 - Checked out beside [neuron-lens](https://github.com/stdlogits/neuron-lens) (`../neuron-lens`). Depends only on the
   `neuron_lens` package (`anatomy`, `arch`, `corpus`, `metric`, `paths`, `readout`, `rules`, `transport`, `weights`),
   never on `neuron-lens/scripts/`. Do not import other experiments or read their runtime artifacts.
-- Keep one authoritative canonical sTGA path and one clean checkpoint schema (`runs/<model>/<run>/checkpoint.pt`) with
+- Keep one authoritative canonical bTGA path and one clean checkpoint schema (`runs/<model>/<run>/checkpoint.pt`) with
   `W_q`, `W_k`, `B_h`, `q_gain`, `q_sink`, and folded Q/K pinning biases.
 - Compact canonical summaries live in `data/summary/`; caches (`data/cache/`), ICA artifacts (`data/ica/`), and run
   checkpoints (`runs/`) remain untracked.

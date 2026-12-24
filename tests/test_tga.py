@@ -109,7 +109,7 @@ def test_pin_blocks_constant_offset_escape():
     assert (zq0.std(dim=(0, 1), unbiased=False) - 1.0).abs().max().item() < 1e-3
 
 
-def test_stga_freeze_roundtrip_and_hyperball():
+def test_btga_freeze_roundtrip_and_hyperball():
     torch.manual_seed(3)
     sp = _tiny_spec()
     layer = TGALayer(sp)

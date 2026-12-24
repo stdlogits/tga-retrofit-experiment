@@ -2,7 +2,7 @@
 
 Depends strictly on the ``neuron_lens`` package (never on ``neuron-lens/scripts/``).
 
-In canonical sTGA (condition ``DB``), each key channel ``(layer, kv_head, c)`` is a one-sided key
+In canonical bTGA (condition ``DB``), each key channel ``(layer, kv_head, c)`` is a one-sided key
 neuron (row ``g*HD + c`` of ``k_proj``) driven by query neurons ``(layer, head, a)`` (row
 ``h*HD + a`` of ``q_proj``) through the bilinear routing matrix ``B_h[a, c]`` and static bias
 ``q_sink[h, c]``:
@@ -455,7 +455,7 @@ def render_unit_cards(ckpt: dict, units_data: dict, lens_data: dict) -> str:
         f"# Stage 4 Unit Cards: {model_id} — `{cfg['run_name']}`",
         "",
         (
-            f"Frozen canonical sTGA / condition `DB` (NoPE + pinned Q/K SiLU + Hyperball `B_h` + `b_sink`), "
+            f"Frozen canonical bTGA / condition `DB` (NoPE + pinned Q/K SiLU + Hyperball `B_h` + `b_sink`), "
             f"{len(docs)} held-out DCLM docs. Each featured key unit shows its top driving query neuron `q_a` "
             f"(with routing weight `B_h[a, c]` and `b_sink[h, c]`), S-lens & R-lens weight reads, top key "
             f"firings `⟪ ⟫`, and top attention events `⟦query⟧ → ⟪key⟫`."

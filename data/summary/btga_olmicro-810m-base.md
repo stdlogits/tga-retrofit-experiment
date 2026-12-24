@@ -1,4 +1,4 @@
-# sTGA (condition DB) Audit: allenai/olmicro-810m-base
+# bTGA (condition DB) Audit: allenai/olmicro-810m-base
 
 ## 1. Fidelity and Escape Audit
 

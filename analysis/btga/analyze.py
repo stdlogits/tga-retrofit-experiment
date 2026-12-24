@@ -1,4 +1,4 @@
-"""Canonical sTGA (condition DB) audit and routing edge-card generator."""
+"""Canonical bTGA (condition DB) audit and routing edge-card generator."""
 
 from __future__ import annotations
 
@@ -220,7 +220,7 @@ def _avg(layers: dict[int, dict], key: str) -> float:
 
 def format_audit_markdown(audits: list[dict], model_id: str) -> str:
     lines = [
-        f"# Canonical sTGA (condition DB) Audit: {model_id}",
+        f"# Canonical bTGA (condition DB) Audit: {model_id}",
         "",
         "## 1. Fidelity and Gate Audit",
         "",
@@ -286,7 +286,7 @@ def generate_edge_cards(
     top_k_tokens: int = 8,
     device: torch.device,
 ) -> str:
-    """Generate by-eye sTGA edge cards: top routing edges (q_a --B[a,b]--> k_b) with S/R lens reads & events."""
+    """Generate by-eye bTGA edge cards: top routing edges (q_a --B[a,b]--> k_b) with S/R lens reads & events."""
     from neuron_lens import anatomy, arch, metric, mlp_neurons
     from neuron_lens.readout import layer_reads, s_tops
     from transformers import AutoTokenizer
@@ -327,9 +327,9 @@ def generate_edge_cards(
         lens_err = str(e)
 
     lines = [
-        f"# sTGA Edge & Neuron Cards: {model_id} — `{cfg['run_name']}`",
+        f"# bTGA Edge & Neuron Cards: {model_id} — `{cfg['run_name']}`",
         "",
-        f"Canonical sTGA / condition `DB` (pinned Q/K SiLU + Hyperball `B_h` + `q_sink`, Q+K ICA init; {n_docs} held-out docs, skip={skip}; pos 0 excluded from non-sink event display).",
+        f"Canonical bTGA / condition `DB` (pinned Q/K SiLU + Hyperball `B_h` + `q_sink`, Q+K ICA init; {n_docs} held-out docs, skip={skip}; pos 0 excluded from non-sink event display).",
         "",
     ]
     if not has_lenses:
@@ -480,13 +480,13 @@ def generate_edge_cards(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Audit canonical sTGA checkpoints and generate routing edge cards.")
+    p = argparse.ArgumentParser(description="Audit canonical bTGA checkpoints and generate routing edge cards.")
     p.add_argument("--model", required=True)
     p.add_argument("--seq-len", type=int, default=512)
     p.add_argument("--runs", nargs="+", required=True, help="Run names under runs/<model>/<run>/checkpoint.pt")
     p.add_argument("--card-runs", nargs="*", default=[], help="Runs to generate detailed S/R-lens edge cards for")
     p.add_argument("--n-docs", type=int, default=32)
-    p.add_argument("--tag", default="stga")
+    p.add_argument("--tag", default="btga")
     p.add_argument("--device", default=None)
     args = p.parse_args()
 

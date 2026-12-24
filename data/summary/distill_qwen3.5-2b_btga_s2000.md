@@ -1,6 +1,6 @@
-# sTGA Retrofit: Qwen/Qwen3.5-2B — `stga_qkica_pinq_sink_s2000`
+# bTGA Retrofit: Qwen/Qwen3.5-2B — `stga_qkica_pinq_sink_s2000`
 
-sTGA / condition DB (NoPE + pre-norm Q/K `silu` + Hyperball `B_h`, `pin_q=True`, `b_sink=True`, init=`qk-ica`). `NorMuonH` + `NAdam` (`lr=0.03`, WSD+rsqrt `ref=2000`, `flat=1500`), `2000` local steps × batch `16` (88.1s, 44.0 ms/step).
+bTGA / condition DB (NoPE + pre-norm Q/K `silu` + Hyperball `B_h`, `pin_q=True`, `b_sink=True`, init=`qk-ica`). `NorMuonH` + `NAdam` (`lr=0.03`, WSD+rsqrt `ref=2000`, `flat=1500`), `2000` local steps × batch `16` (88.1s, 44.0 ms/step).
 
 ## Summary
 

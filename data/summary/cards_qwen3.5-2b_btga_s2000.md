@@ -1,4 +1,4 @@
-# sTGA Edge & Neuron Cards: Qwen/Qwen3.5-2B — `stga_qkica_pinq_sink_s2000`
+# bTGA Edge & Neuron Cards: Qwen/Qwen3.5-2B — `stga_qkica_pinq_sink_s2000`
 
 Config: `bilinear=True`, `pin_q=True`, `b_sink=True`, `act=silu`, `qk_ica=True` (32 held-out docs, skip=16; pos 0 excluded from non-sink event display).
 

@@ -1,4 +1,4 @@
-"""Stage 3 — CUDA-optimized cached local distillation and evaluation for canonical sTGA (condition DB, NoPE).
+"""Stage 3 — CUDA-optimized cached local distillation and evaluation for canonical bTGA (condition DB, NoPE).
 
 Trains every target attention layer locally against the frozen teacher's attention probabilities
 ``KL(A_T || A_S)`` directly from ``TeacherCache`` using packed-bucket ``NorMuonH`` (Hyperball on
@@ -528,13 +528,13 @@ def distill(
     seed: int = 0,
     log=print,
 ) -> Path:
-    """Stages 2 + 3: absorb separate Q-ICA & K-ICA into NoPE canonical sTGA (condition DB) layers and locally distill."""
+    """Stages 2 + 3: absorb separate Q-ICA & K-ICA into NoPE canonical bTGA (condition DB) layers and locally distill."""
     device = torch.device(device_name) if device_name else default_device()
     configure_cuda(device)
     compute_dtype = default_dtype(device)
     effective_ref = steps if ref_steps is None else ref_steps
     warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=effective_ref)
-    name = run_name or f"stga_s{steps}"
+    name = run_name or f"btga_s{steps}"
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
     SUMMARY.mkdir(parents=True, exist_ok=True)
@@ -542,7 +542,7 @@ def distill(
     t0 = time.time()
     use_triton = device.type == "cuda" and triton_available()
     log(
-        f"=== Stage 2+3 Distill [Canonical sTGA / DB (pinQ + b_sink + Q+K ICA)]: {cache.model_id} | run={name} | "
+        f"=== Stage 2+3 Distill [Canonical bTGA / DB (pinQ + b_sink + Q+K ICA)]: {cache.model_id} | run={name} | "
         f"lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
         f"B={batch_size} dtype={compute_dtype} dev={device} triton={use_triton} ==="
     )
@@ -823,10 +823,10 @@ def distill(
 def _format_distill_report(m: dict, att_layers: list[int]) -> str:
     cfg = m["config"]
     lines = [
-        f"# sTGA Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
+        f"# bTGA Retrofit: {cfg['model_id']} — `{cfg['run_name']}`",
         "",
         (
-            f"Canonical sTGA / condition `DB` (NoPE + pinned pre-norm Q & K SiLU + per-head Hyperball `B_h` + `q_sink`, "
+            f"Canonical bTGA / condition `DB` (NoPE + pinned pre-norm Q & K SiLU + per-head Hyperball `B_h` + `q_sink`, "
             f"initialized from separate Q-ICA & K-ICA). `NorMuonH` + `NAdam` (`lr={cfg['lr']:g}`, "
             f"WSD+rsqrt `ref={cfg['ref_steps']}`, `flat={cfg['flat_step']}`), "
             f"`{cfg['steps']}` local steps × batch `{cfg['batch_size']}` ({m['train_secs']:.1f}s, {m['ms_per_step']:.1f} ms/step)."

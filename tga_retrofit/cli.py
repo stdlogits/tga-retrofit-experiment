@@ -1,8 +1,8 @@
-"""Unified CLI for the canonical four-stage sTGA (condition DB) retrofit pipeline.
+"""Unified CLI for the canonical four-stage bTGA (condition DB) retrofit pipeline.
 
     tga-retrofit cache     ...   # Stage 0: build reusable BF16 teacher layer-input cache
     tga-retrofit ica       ...   # Stage 1: fit full-head live-subspace K-ICA & Q-ICA bases
-    tga-retrofit distill   ...   # Stage 2+3: absorb Q/K ICA into NoPE sTGA (pinQ + B_h + b_sink) & distill
+    tga-retrofit distill   ...   # Stage 2+3: absorb Q/K ICA into NoPE bTGA (pinQ + B_h + b_sink) & distill
     tga-retrofit interpret ...   # Stage 4: collect unit activations/events & S/R-lens reads
     tga-retrofit pipeline  ...   # Run all four stages end-to-end
     tga-retrofit align     ...   # Compare learned units across two checkpoints
@@ -51,7 +51,7 @@ def _add_common(p: argparse.ArgumentParser) -> None:
 
 
 def _add_distill_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--name", default=None, help="Run name (default: stga_s<steps>)")
+    p.add_argument("--name", default=None, help="Run name (default: btga_s<steps>)")
     p.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     p.add_argument("--ref-steps", type=int, default=None, help="Fixed reference horizon for 2%% warmup & 75%% 1/sqrt(t) decay (default: --steps)")
     p.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
@@ -67,7 +67,7 @@ def _add_distill_args(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tga-retrofit",
-        description="Retrofit canonical Split-TGA / condition DB (NoPE + pinned pre-norm Q/K SiLU + Hyperball B_h + b_sink) into pretrained transformers.",
+        description="Retrofit canonical Bilinear TGA / condition DB (NoPE + pinned pre-norm Q/K SiLU + Hyperball B_h + b_sink) into pretrained transformers.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -87,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ica.add_argument("--overwrite", action="store_true")
 
     # --- distill
-    p_dist = sub.add_parser("distill", help="Stages 2+3: NoPE canonical sTGA (pinQ + B_h + b_sink, Q+K ICA init) + local distillation.")
+    p_dist = sub.add_parser("distill", help="Stages 2+3: NoPE canonical bTGA (pinQ + B_h + b_sink, Q+K ICA init) + local distillation.")
     _add_common(p_dist)
     _add_distill_args(p_dist)
 

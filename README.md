@@ -1,13 +1,13 @@
 # tga-retrofit-experiment
 
-Retrofitting **Split Triply Gated Attention (sTGA, `pretrain-experiment` condition `DB`)** into pretrained transformers
+Retrofitting **Bilinear Triply Gated Attention (bTGA, `pretrain-experiment` condition `DB`)** into pretrained transformers
 so every attention layer's queries and keys become separate, one-sided, 50%-sparse dictionaries coupled through an
 explicit per-head bilinear routing table. Built on [neuron-lens](https://github.com/stdlogits/neuron-lens).
 
-## How canonical sTGA works
+## How canonical bTGA works
 
 Standard softmax attention computes $q_h(x_i) \cdot k_g(x_j)$ with rotational $GL(d)$ symmetry between queries and keys,
-so individual channels are not privileged features. Canonical sTGA replaces each attention layer's QK path with NoPE
+so individual channels are not privileged features. Canonical bTGA replaces each attention layer's QK path with NoPE
 (no RoPE), pre-norm SiLU gates on both sides, a per-head Hyperball routing matrix $B_h \in \mathbb{R}^{d \times d}$, and
 a per-head static query bias $b_{\text{sink},h} \in \mathbb{R}^{d}$:
 
@@ -49,8 +49,8 @@ per-layer teacher-forced; full experimental progression and ablations in [docs/f
 
 | model | steps (tokens) | untrained KL (Δloss) | frozen KL (Δloss) | gap closed | q / k rate | q / k kurt | q / k PR | twins | cards |
 |---|---:|---:|---:|---:|---|---|---|---|---|
-| **Olmicro-810M-base** *(3 attn layers)* | 4k (32.8M) | .122 (+.119) | **.0056 (+.0056)** | **95%** | **.52 / .49** | **3.02 / 3.87** | **18 / 17** | **0/24** | [cards](data/summary/cards_olmicro-810m-base_stga_s4000.md) |
-| **Qwen3.5-2B** *(6 attn layers)* | 2k (16.4M) | .253 (+.232) | **.0109 (+.0092)** | **96%** | **.52 / .50** | **3.53 / 4.37** | **29 / 30** | **0/12** | [cards](data/summary/cards_qwen3.5-2b_stga_s2000.md) |
+| **Olmicro-810M-base** *(3 attn layers)* | 4k (32.8M) | .122 (+.119) | **.0056 (+.0056)** | **95%** | **.52 / .49** | **3.02 / 3.87** | **18 / 17** | **0/24** | [cards](data/summary/cards_olmicro-810m-base_btga_s4000.md) |
+| **Qwen3.5-2B** *(6 attn layers)* | 2k (16.4M) | .253 (+.232) | **.0109 (+.0092)** | **96%** | **.52 / .50** | **3.53 / 4.37** | **29 / 30** | **0/12** | [cards](data/summary/cards_qwen3.5-2b_btga_s2000.md) |
 
 ## Pipeline
 
@@ -108,13 +108,13 @@ Or stage by stage (reusing the cached layer inputs and Q/K ICA bases):
 tga-retrofit cache     --model allenai/olmicro-810m-base --n-calib 128 --n-train 4096
 tga-retrofit ica       --model allenai/olmicro-810m-base
 tga-retrofit distill   --model allenai/olmicro-810m-base --steps 4000 --ref-steps 2000
-tga-retrofit interpret --model allenai/olmicro-810m-base --name stga_s4000
+tga-retrofit interpret --model allenai/olmicro-810m-base --name btga_s4000
 ```
 
 Audit routing geometry and generate top routing edge cards:
 
 ```bash
-python analysis/stga/analyze.py --model allenai/olmicro-810m-base --runs stga_s4000 --card-runs stga_s4000
+python analysis/btga/analyze.py --model allenai/olmicro-810m-base --runs btga_s4000 --card-runs btga_s4000
 ```
 
 Compare learned key units across two checkpoints:
@@ -131,7 +131,7 @@ tga-retrofit align runs/<model>/<run_a>/checkpoint.pt runs/<model>/<run_b>/check
   with GPU preloading and double-buffered pinned host streaming.
 - `tga_retrofit/ica.py`: live-subspace `logcosh` FastICA for keys and queries (batched CUDA IEEE-FP32/FP64 with
   active-head compaction) and exact invertible nullspace completion.
-- `tga_retrofit/tga.py`: canonical sTGA layer (`TGALayer`), separate Q+K ICA absorption into `(W_q, W_k, B_h, q_sink)`,
+- `tga_retrofit/tga.py`: canonical bTGA layer (`TGALayer`), separate Q+K ICA absorption into `(W_q, W_k, B_h, q_sink)`,
   calibration, and zero-overhead `freeze()` export.
 - `tga_retrofit/kernels.py`: Triton fused causal Flash-Attention-KL forward + analytical `(dQ_S, dK_S)` backward kernels.
 - `tga_retrofit/optim.py`: static-shape compiled `NorMuonH` (Hyperball on `W_q`, `W_k`, `B_h`) + batched `NAdam`
@@ -141,8 +141,8 @@ tga-retrofit align runs/<model>/<run_a>/checkpoint.pt runs/<model>/<run_b>/check
 - `tga_retrofit/interpret.py`: Stage 4 activation/event collector, S/R-lens weight readout for key units and their
   primary driving query neurons, unit cards, and run alignment.
 - `tga_retrofit/cli.py`: `tga-retrofit` CLI entry point.
-- `analysis/stga/analyze.py`: sTGA gate/escape audit, `B_h` geometry diagnostics, and routing edge cards.
-- `data/summary/`: tracked canonical ICA summaries, distillation reports, sTGA audits, and edge cards.
+- `analysis/btga/analyze.py`: bTGA gate/escape audit, `B_h` geometry diagnostics, and routing edge cards.
+- `data/summary/`: tracked canonical ICA summaries, distillation reports, bTGA audits, and edge cards.
 - `tests/`: Q+K ICA absorption, Q/K pinning, Hyperball optimizer, freeze roundtrip, and Triton Flash-KL tests (`pytest`).
 
 ## Credits

@@ -1,6 +1,6 @@
-# sTGA Retrofit: allenai/olmicro-810m-base — `stga_qkica_pinq_sink_s4000`
+# bTGA Retrofit: allenai/olmicro-810m-base — `stga_qkica_pinq_sink_s4000`
 
-sTGA / condition DB (NoPE + pre-norm Q/K `silu` + Hyperball `B_h`, `pin_q=True`, `b_sink=True`, init=`qk-ica`). `NorMuonH` + `NAdam` (`lr=0.03`, WSD+rsqrt `ref=2000`, `flat=1500`), `4000` local steps × batch `16` (61.1s, 15.3 ms/step).
+bTGA / condition DB (NoPE + pre-norm Q/K `silu` + Hyperball `B_h`, `pin_q=True`, `b_sink=True`, init=`qk-ica`). `NorMuonH` + `NAdam` (`lr=0.03`, WSD+rsqrt `ref=2000`, `flat=1500`), `4000` local steps × batch `16` (61.1s, 15.3 ms/step).
 
 ## Summary
 

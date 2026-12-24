@@ -1,4 +1,4 @@
-# sTGA Edge & Neuron Cards: allenai/olmicro-810m-base — `stga_qkica_pinq_sink_s4000`
+# bTGA Edge & Neuron Cards: allenai/olmicro-810m-base — `stga_qkica_pinq_sink_s4000`
 
 Config: `bilinear=True`, `pin_q=True`, `b_sink=True`, `act=silu`, `qk_ica=True` (32 held-out docs, skip=16; pos 0 excluded from non-sink event display).
 

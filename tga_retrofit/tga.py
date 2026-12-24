@@ -1,4 +1,4 @@
-"""Stage 2 — Canonical Split-TGA (sTGA / condition ``DB``) attention layer (NoPE).
+"""Stage 2 — Canonical Bilinear TGA (bTGA / condition ``DB``) attention layer (NoPE).
 
 Absorbs separate Stage 1 per-head Q-ICA and per-KV-head K-ICA bases into ``W_q``, ``W_k``,
 per-head Hyperball bilinear routing matrices ``B_h in R^{HD x HD}``, and per-head static query
@@ -44,7 +44,7 @@ def absorb_qk_ica_weights(
     q_bases_per_h: list[dict[str, Tensor | int]],
     k_bases_per_kv: list[dict[str, Tensor | int]],
 ) -> tuple[Tensor, Tensor, Tensor | None, Tensor, Tensor]:
-    """Absorb separate per-query-head Q-ICA and per-KV-head K-ICA bases into sTGA initial weights.
+    """Absorb separate per-query-head Q-ICA and per-KV-head K-ICA bases into bTGA initial weights.
 
     Given ``k_T - mu_K = W_K^{-1} diag(s_K tau_K) z_K`` and ``q_T = mu_Q + W_Q^{-1} diag(s_Q tau_Q) z_Q``:
         Wk_g       = diag(s_K / tau_K) @ W_K @ diag(gamma_k_g) @ Wk0_g
@@ -112,7 +112,7 @@ def absorb_qk_ica_weights(
 
 
 class TGALayer(nn.Module):
-    """Canonical Split-TGA (sTGA / condition ``DB``) layer: NoPE + pinned Q/K SiLU + Hyperball ``B_h`` + ``q_sink``."""
+    """Canonical Bilinear TGA (bTGA / condition ``DB``) layer: NoPE + pinned Q/K SiLU + Hyperball ``B_h`` + ``q_sink``."""
 
     def __init__(
         self,
@@ -299,12 +299,12 @@ class TGALayer(nn.Module):
         return u_bthd.transpose(1, 2), q_bthd.transpose(1, 2), k, z_q, z_k
 
     def qk(self, x: Tensor, *, return_z: bool = False):
-        """Compute NoPE sTGA ``(q, k)`` ``[B, H, T, HD]``, ``[B, KV, T, HD]`` in FP32 (and optionally key ``z_k``)."""
+        """Compute NoPE bTGA ``(q, k)`` ``[B, H, T, HD]``, ``[B, KV, T, HD]`` in FP32 (and optionally key ``z_k``)."""
         _u, q, k, _zq, z_k = self.qk_parts(x)
         return (q, k, z_k) if return_z else (q, k)
 
     def attn_logp(self, x: Tensor, mask: Tensor, *, return_all: bool = False):
-        """Compute NoPE sTGA log attention probabilities ``[B, H, T, T]`` in FP32 (zero-copy GQA matmul)."""
+        """Compute NoPE bTGA log attention probabilities ``[B, H, T, T]`` in FP32 (zero-copy GQA matmul)."""
         sp = self.spec
         q, k, z = self.qk(x, return_z=True)
         B, H, T, HD = q.shape
