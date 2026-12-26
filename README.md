@@ -47,10 +47,10 @@ Validated on `allenai/olmicro-810m-base` (natively NoPE, `G = 2`, `d = 128`) and
 `G = 4`, `d = 256`), gating 100% of every target attention layer's Q and K channels (`64` held-out DCLM docs e2e, `32`
 per-layer teacher-forced; full experimental progression and ablations in [docs/findings.md](docs/findings.md)):
 
-| model | steps (tokens) | untrained KL (Δloss) | frozen KL (Δloss) | gap closed | q / k rate | q / k kurt | q / k PR | twins | cards |
-|---|---:|---:|---:|---:|---|---|---|---|---|
-| **Olmicro-810M-base** *(3 attn layers)* | 4k (32.8M) | .122 (+.119) | **.0056 (+.0056)** | **95%** | **.52 / .49** | **3.02 / 3.87** | **18 / 17** | **0/24** | [cards](data/summary/cards_olmicro-810m-base_btga_s4000.md) |
-| **Qwen3.5-2B** *(6 attn layers)* | 2k (16.4M) | .253 (+.232) | **.0109 (+.0092)** | **96%** | **.52 / .50** | **3.53 / 4.37** | **29 / 30** | **0/12** | [cards](data/summary/cards_qwen3.5-2b_btga_s2000.md) |
+| model | steps (tokens) | untrained KL (Δloss) | frozen KL (Δloss) | rel MSE | gap closed | q / k rate | q / k kurt | q / k PR | twins | cards |
+|---|---:|---:|---:|---:|---:|---|---|---|---|---|
+| **Olmicro-810M-base** *(3 attn layers)* | 4k (32.8M) | .120 (+.114) | **.0051 (+.0036)** | **.0043** | **96%** | **.49 / .48** | **3.97 / 4.61** | **18 / 17** | **0/24** | [cards](data/summary/cards_olmicro-810m-base_btga_s4000.md) |
+| **Qwen3.5-2B** *(6 attn layers)* | 2k (16.4M) | .256 (+.235) | **.0148 (+.0097)** | **.0383** | **94%** | **.49 / .48** | **4.48 / 5.02** | **28 / 30** | **0/12** | [cards](data/summary/cards_qwen3.5-2b_btga_s2000.md) |
 
 ## Pipeline
 
@@ -58,15 +58,16 @@ Every run executes one four-stage pipeline (`tga-retrofit`, or `python -m tga_re
 
 1. **Cache (`tga-retrofit cache`)** — one batched BF16 forward pass of the frozen base decoder stack (skipping
    `lm_head`) writes each target attention layer's residual inputs `x` (memmapped binary files), shared RoPE tables,
-   and extracted teacher `W_q`/`W_k` weights to `data/cache/<model>_T<seq_len>/`.
+   and extracted teacher Q/K and frozen V/gate/O weights to `data/cache/<model>_T<seq_len>/`.
 2. **ICA rotate (`tga-retrofit ica`)** — fits full-head live-subspace `logcosh` FastICA on post-norm keys per KV head
    (`data/ica/<model>_T<seq_len>.pt`) and on post-norm queries per query head (`data/ica/<model>_T<seq_len>_q.pt`).
 3. **Distill (`tga-retrofit distill`)** — absorbs Q-ICA and K-ICA into `(W_q, W_k, B_h, q_sink)`, removes RoPE,
-   calibrates pinning stats and per-head `(q_gain, q_sink)` scale, and trains each attention layer locally against the
-   frozen teacher's attention probabilities `KL(A_T || A_S)` (positions `t >= 16`) with packed-bucket `NorMuonH`
-   (Hyperball retraction on `W_q`, `W_k`, `B_h`) + `NAdam` (`q_gain >= 1e-4`, `q_sink`, optional `q_bias`) at
-   `lr = 0.03`, `B = 16`, under the WSD+`rsqrt` schedule (2% linear warmup and `1/sqrt(t)` decay past 75% of
-   `--ref-steps`, plus 25% `1 - sqrt(u)` cooldown to 0), then exports `freeze()` weights.
+   calibrates pinning stats and per-head `(q_gain, q_sink)` scale, and trains each attention layer locally on
+   **gated-output relative MSE** (`‖o_proj(G_T ⊙ (A_S V)) − o_proj(G_T ⊙ (A_T V))‖² / ‖y_T‖²`, positions `t >= 16`,
+   keeping `V`, output gate `G_T`, and `o_proj` strictly frozen) with packed-bucket `NorMuonH` (Hyperball retraction
+   on `W_q`, `W_k`, `B_h`) + `NAdam` (`q_gain >= 1e-4`, `q_sink`, optional `q_bias`) at `lr = 0.03`, `B = 16`, under the
+   WSD+`rsqrt` schedule (2% linear warmup and `1/sqrt(t)` decay past 75% of `--ref-steps`, plus 25% `1 - sqrt(u)`
+   cooldown to 0), then exports `freeze()` weights.
 4. **Interpret (`tga-retrofit interpret`)** — runs the frozen retrofitted model on held-out text to collect unit firing
    rates, work shares, top key contexts, each key unit's top driving query neuron via `B_h`, and top attention events
    (`⟦query⟧ → ⟪key⟫`), then reads key and query rows through `neuron-lens`'s S-lens and R-lens in the residual's
@@ -74,17 +75,17 @@ Every run executes one four-stage pipeline (`tga-retrofit`, or `python -m tga_re
 
 ## CUDA performance (RTX 4090 & H100)
 
-- **Triton fused causal Flash-Attention-KL (`tga_retrofit/kernels.py`):** computes exact FP32 online-softmax KL and
-  analytical `(dQ_S, dK_S)` directly in SRAM without materializing `[B, H, T, T]` logits or probabilities in HBM,
-  skipping the causal upper triangle; `q̃_h = u_h B_h + q_sink` feeds straight into the kernel.
+- **Native fused FlashAttention SDPA (`tga_retrofit/distill.py`):** computes teacher and student gated attention outputs
+  directly through PyTorch's fused causal SDPA (`enable_gqa=True`) without materializing `[B, H, T, T]` logits or
+  probabilities in HBM; `q̃_h = u_h B_h + q_sink` feeds straight into SDPA.
 - **Automatic VRAM-resident layer grouping:** holds training layer caches directly in VRAM (all layers at once on
   H100 80 GB, greedy VRAM-resident groups on 4090 24 GB) with zero PCIe transfer during training, falling back to
   double-buffered pinned host streaming for oversized caches.
 - **Batched CUDA FastICA & compiled `NorMuonH`/`NAdam`:** runs Stage 1 Q-ICA and K-ICA with batched IEEE FP32
   projections, exact FP64 orthogonalization, and active-head compaction, and compiles static-shape in-place `NorMuonH`
   (packing `q_proj`, `k_proj`, and all `B_h` matrices by shape) + batched `NAdam` with fused `q_gain >= 1e-4` clamping.
-- **Measured RTX 4090 throughput (`B = 16, T = 512`):** `15.3 ms/step` on Olmicro-810M (`61s` for 4k steps) and
-  `44.0 ms/step` on Qwen3.5-2B (`88s` for 2k steps).
+- **Measured RTX 4090 throughput (`B = 16, T = 512`):** `26.6 ms/step` on Olmicro-810M (`106s` for 4k steps) and
+  `103.2 ms/step` on Qwen3.5-2B (`206s` for 2k steps).
 
 ## Quickstart
 
@@ -133,17 +134,16 @@ tga-retrofit align runs/<model>/<run_a>/checkpoint.pt runs/<model>/<run_b>/check
   active-head compaction) and exact invertible nullspace completion.
 - `tga_retrofit/tga.py`: canonical bTGA layer (`TGALayer`), separate Q+K ICA absorption into `(W_q, W_k, B_h, q_sink)`,
   calibration, and zero-overhead `freeze()` export.
-- `tga_retrofit/kernels.py`: Triton fused causal Flash-Attention-KL forward + analytical `(dQ_S, dK_S)` backward kernels.
 - `tga_retrofit/optim.py`: static-shape compiled `NorMuonH` (Hyperball on `W_q`, `W_k`, `B_h`) + batched `NAdam`
   (`q_gain >= 1e-4`, `q_sink`, optional `q_bias`) and WSD+`rsqrt` schedule.
-- `tga_retrofit/distill.py`: VRAM-grouped local attention-KL distillation, per-layer evaluation, and vocab-chunked
-  end-to-end evaluation.
+- `tga_retrofit/distill.py`: VRAM-grouped local gated-output relative MSE distillation via fused SDPA, per-layer
+  evaluation, and vocab-chunked end-to-end evaluation.
 - `tga_retrofit/interpret.py`: Stage 4 activation/event collector, S/R-lens weight readout for key units and their
   primary driving query neurons, unit cards, and run alignment.
 - `tga_retrofit/cli.py`: `tga-retrofit` CLI entry point.
 - `analysis/btga/analyze.py`: bTGA gate/escape audit, `B_h` geometry diagnostics, and routing edge cards.
 - `data/summary/`: tracked canonical ICA summaries, distillation reports, bTGA audits, and edge cards.
-- `tests/`: Q+K ICA absorption, Q/K pinning, Hyperball optimizer, freeze roundtrip, and Triton Flash-KL tests (`pytest`).
+- `tests/`: Q+K ICA absorption, Q/K pinning, Hyperball optimizer, freeze roundtrip, and gated-output MSE tests (`pytest`).
 
 ## Credits
 

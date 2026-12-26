@@ -1,14 +1,16 @@
-"""Stage 3 — CUDA-optimized cached local distillation and evaluation for canonical bTGA (condition DB, NoPE).
+"""Stage 3 — CUDA-optimized cached local gated-output MSE distillation and evaluation for canonical bTGA (condition DB, NoPE).
 
-Trains every target attention layer locally against the frozen teacher's attention probabilities
-``KL(A_T || A_S)`` directly from ``TeacherCache`` using packed-bucket ``NorMuonH`` (Hyperball on
-``q_proj``, ``k_proj``, and per-head ``q_bilinear``) + ``NAdam`` (on ``q_gain >= 1e-4``, ``q_sink``,
-and optional ``q_bias``) under ``pretrain-experiment``'s WSD+rsqrt schedule (2% warmup and
-``1/sqrt(t)`` decay past 75% of ``ref_steps``, plus 25% ``1 - sqrt(u)`` cooldown to 0).
+Trains every target attention layer locally to match the frozen teacher's gated attention block
+output ``||o_proj(G_T * (A_S V)) - o_proj(G_T * (A_T V))||^2 / ||y_T||^2`` directly from
+``TeacherCache`` (leaving ``V``, the output gate ``G_T``, and ``o_proj`` strictly frozen) using
+packed-bucket ``NorMuonH`` (Hyperball on ``q_proj``, ``k_proj``, and per-head ``q_bilinear``) +
+``NAdam`` (on ``q_gain >= 1e-4``, ``q_sink``, and optional ``q_bias``) under ``pretrain-experiment``'s
+WSD+rsqrt schedule (2% warmup and ``1/sqrt(t)`` decay past 75% of ``ref_steps``, plus 25%
+``1 - sqrt(u)`` cooldown to 0).
 
 CUDA optimizations (RTX 4090 / H100):
-- Fused Triton causal Flash-Attention-KL forward + analytical backward kernel (skips upper triangle,
-  never materializes ``[B, H, T, T]`` logits or probabilities in HBM).
+- Native fused FlashAttention / cuDNN SDPA forward + backward (never materializes ``[B, H, T, T]``
+  logits or probabilities in HBM during training).
 - Shared functional ``torch.compile`` QK preparation across all layers of matching geometry.
 - Automatic VRAM-resident layer grouping: holds the full training cache in VRAM (all layers at once
   on H100 80 GB, or greedy VRAM-resident layer groups on 4090 24 GB) with zero PCIe transfer during
@@ -43,7 +45,6 @@ from .cache import (
     PinnedBatchPrefetcher,
     TeacherCache,
 )
-from .kernels import flash_attn_kl, triton_available
 from .optim import build_optimizers, lr_multiplier, resolve_schedule, set_lr_multiplier
 from .paths import SUMMARY, ica_path, model_stem, q_ica_path, run_dir
 from .tga import PIN_MOMENTUM, TGALayer, rms_normalize
@@ -174,67 +175,7 @@ _compiled_teacher_qk = torch.compile(_teacher_qk_rope_fn, fullgraph=True, dynami
 _compiled_student_qk = torch.compile(_student_qk_train_fn, fullgraph=True, dynamic=False)
 
 
-def _layer_step_cuda(
-    teacher: TeacherAttention,
-    student: TGALayer,
-    x: Tensor,
-    cos: Tensor | None,
-    sin: Tensor | None,
-    skip: int,
-) -> Tensor:
-    sp = student.spec
-    with torch.no_grad():
-        qt, kt = _compiled_teacher_qk(
-            x,
-            teacher.Wq,
-            teacher.Wk,
-            teacher.bq,
-            teacher.bk,
-            teacher.q_gain,
-            teacher.k_gain,
-            cos,
-            sin,
-            sp.q_heads,
-            sp.kv_heads,
-            sp.head_dim,
-            sp.has_q_norm,
-            sp.has_k_norm,
-            sp.q_norm_full_proj,
-            sp.k_norm_full_proj,
-            sp.q_norm_eps,
-            sp.k_norm_eps,
-        )
-    q_b = torch.stack(list(student.q_bilinear), dim=0)
-    qs, ks = _compiled_student_qk(
-        x,
-        student.q_proj,
-        student.k_proj,
-        student.q_bias,
-        student.q_gain,
-        student.pin_mean,
-        student.pin_var,
-        student.q_pin_mean,
-        student.q_pin_var,
-        q_b,
-        student.q_sink,
-        sp.q_heads,
-        sp.kv_heads,
-        sp.head_dim,
-        student.pin_eps,
-        student.norm_eps,
-    )
-    return flash_attn_kl(
-        qt,
-        kt,
-        qs,
-        ks,
-        scaling=sp.scaling,
-        skip=skip,
-        sliding_window=sp.sliding_window,
-    )
-
-
-def _layer_step_fallback(
+def _layer_step_gated_mse(
     teacher: TeacherAttention,
     student: TGALayer,
     x: Tensor,
@@ -242,11 +183,85 @@ def _layer_step_fallback(
     sin: Tensor | None,
     mask: Tensor,
     skip: int,
+    *,
+    use_compile: bool,
 ) -> Tensor:
+    """Relative MSE between student and frozen teacher gated attention outputs (positions ``t >= skip``)."""
+    sp = student.spec
+    B, T, _ = x.shape
+    use_mask = sp.sliding_window is not None and T > sp.sliding_window
+
     with torch.no_grad():
-        lp_t, _, _ = teacher.attn_logp(x, cos, sin, mask)
-    lp_s = student.attn_logp(x, mask, return_all=False)
-    return kl_rows(lp_t, lp_s)[..., skip:].mean()
+        if use_compile:
+            qt, kt = _compiled_teacher_qk(
+                x,
+                teacher.Wq,
+                teacher.Wk,
+                teacher.bq,
+                teacher.bk,
+                teacher.q_gain,
+                teacher.k_gain,
+                cos,
+                sin,
+                sp.q_heads,
+                sp.kv_heads,
+                sp.head_dim,
+                sp.has_q_norm,
+                sp.has_k_norm,
+                sp.q_norm_full_proj,
+                sp.k_norm_full_proj,
+                sp.q_norm_eps,
+                sp.k_norm_eps,
+            )
+        else:
+            qt, kt = teacher.qk_rope(x, cos, sin)
+        v, gate = teacher.v_and_gate(x)
+        if use_mask:
+            av_t = F.scaled_dot_product_attention(
+                qt.to(v.dtype), kt.to(v.dtype), v, attn_mask=mask, scale=sp.scaling, enable_gqa=sp.gqa_groups > 1
+            )
+        else:
+            av_t = F.scaled_dot_product_attention(
+                qt.to(v.dtype), kt.to(v.dtype), v, is_causal=True, scale=sp.scaling, enable_gqa=sp.gqa_groups > 1
+            )
+        av_t_bthd = av_t.transpose(1, 2).reshape(B, T, sp.q_heads * sp.head_dim)
+        y_t = teacher.project_out(av_t_bthd, gate)[:, skip:]
+        y_t_sq = y_t.pow(2).mean().clamp_min(1e-6)
+
+    if use_compile:
+        q_b = torch.stack(list(student.q_bilinear), dim=0)
+        qs, ks = _compiled_student_qk(
+            x,
+            student.q_proj,
+            student.k_proj,
+            student.q_bias,
+            student.q_gain,
+            student.pin_mean,
+            student.pin_var,
+            student.q_pin_mean,
+            student.q_pin_var,
+            q_b,
+            student.q_sink,
+            sp.q_heads,
+            sp.kv_heads,
+            sp.head_dim,
+            student.pin_eps,
+            student.norm_eps,
+        )
+    else:
+        qs, ks = student.qk(x, return_z=False)
+
+    if use_mask:
+        av_s = F.scaled_dot_product_attention(
+            qs.to(v.dtype), ks.to(v.dtype), v, attn_mask=mask, scale=sp.scaling, enable_gqa=sp.gqa_groups > 1
+        )
+    else:
+        av_s = F.scaled_dot_product_attention(
+            qs.to(v.dtype), ks.to(v.dtype), v, is_causal=True, scale=sp.scaling, enable_gqa=sp.gqa_groups > 1
+        )
+    av_s_bthd = av_s.transpose(1, 2).reshape(B, T, sp.q_heads * sp.head_dim)
+    y_s = teacher.project_out(av_s_bthd, gate)[:, skip:]
+    return (y_s - y_t).pow(2).mean() / y_t_sq
 
 
 def _load_ica_bases(cache: TeacherCache) -> dict[int, list[dict[str, Tensor | int]]]:
@@ -344,6 +359,7 @@ def evaluate_local(
 
     acc = {
         l: {
+            "rel_mse": 0.0,
             "kl": 0.0,
             "pass": 0.0,
             "q_pass": 0.0,
@@ -362,9 +378,10 @@ def evaluate_local(
         bs = len(batch)
         for l in eval_layers:
             student = students[l]
+            teacher = teachers[l]
             x = cache.load_x(l, batch, device=device)
             cos, sin = ropes[l]
-            lp_t, _, _ = teachers[l].attn_logp(x, cos, sin, masks[l])
+            lp_t, _, _ = teacher.attn_logp(x, cos, sin, masks[l])
             u_s, q_s, k_s, zq_s, zk_s = student.qk_parts(x)
             sp = student.spec
             B, H, T, HD = q_s.shape
@@ -372,6 +389,14 @@ def evaluate_local(
             logits = torch.matmul(q_s.view(B, KV, G, T, HD), k_s.unsqueeze(2).transpose(-1, -2)).reshape(B, H, T, T) * sp.scaling
             lp_s = logits.masked_fill(~masks[l], -1e9).log_softmax(dim=-1)
             a = acc[l]
+            if teacher.Wo is not None:
+                y_t, v, gate = teacher.gated_output(x, cos, sin, masks[l])
+                v_h = v.float().repeat_interleave(G, dim=1) if G > 1 else v.float()
+                av_s = torch.matmul(lp_s.exp(), v_h).transpose(1, 2).reshape(B, T, H * HD)
+                y_s = teacher.project_out(av_s, gate)
+                err = (y_s[:, skip:] - y_t[:, skip:]).pow(2).sum().item()
+                den = y_t[:, skip:].pow(2).sum().clamp_min(1e-12).item()
+                a["rel_mse"] += (err / den) * bs
             a["kl"] += kl_rows(lp_t, lp_s)[..., skip:].mean().item() * bs
             zv = zk_s[:, skip:]
             a["pass"] += (zv > 0.0).float().mean().item() * bs
@@ -404,6 +429,7 @@ def evaluate_local(
         dk_sum += dk
         db_sum += db
         layer_metrics[l] = {
+            "rel_mse": a["rel_mse"] / n,
             "kl": a["kl"] / n,
             "pass": a["pass"] / n,
             "q_pass": a["q_pass"] / n,
@@ -422,6 +448,7 @@ def evaluate_local(
         students[l].train(st)
 
     return {
+        "mean_rel_mse": sum(m["rel_mse"] for m in layer_metrics.values()) / len(layer_metrics),
         "mean_layer_kl": sum(m["kl"] for m in layer_metrics.values()) / len(layer_metrics),
         "dWq": dq_sum / len(layer_metrics),
         "dWk": dk_sum / len(layer_metrics),
@@ -540,15 +567,16 @@ def distill(
     SUMMARY.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
-    use_triton = device.type == "cuda" and triton_available()
+    use_compile = device.type == "cuda"
     log(
-        f"=== Stage 2+3 Distill [Canonical bTGA / DB (pinQ + b_sink + Q+K ICA)]: {cache.model_id} | run={name} | "
-        f"lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
-        f"B={batch_size} dtype={compute_dtype} dev={device} triton={use_triton} ==="
+        f"=== Stage 2+3 Distill [Canonical bTGA / DB (gated-output MSE, pinQ + b_sink + Q+K ICA)]: {cache.model_id} | "
+        f"run={name} | lr={lr:g} steps={steps} (ref={effective_ref} wu={warmup_steps} flat={flat_step} cd={decay_steps}) "
+        f"B={batch_size} dtype={compute_dtype} dev={device} ==="
     )
 
     k_bases = _load_ica_bases(cache)
     q_bases = _load_q_ica_bases(cache)
+    teacher_vo = cache.ensure_teacher_vo(log=log)
     teachers: dict[int, TeacherAttention] = {}
     students: dict[int, TGALayer] = {}
     masks: dict[int, Tensor] = {}
@@ -561,7 +589,7 @@ def distill(
         sp = cache.specs[l]
         masks[l] = causal_mask(cache.seq_len, device, sliding_window=sp.sliding_window)
         ropes[l] = cache.rope_on(l, device)
-        ta = TeacherAttention(sp, cache.teacher_weights[l], compute_dtype=compute_dtype).to(device)
+        ta = TeacherAttention(sp, cache.teacher_weights[l], vo_weights=teacher_vo[l], compute_dtype=compute_dtype).to(device)
         st = TGALayer.from_teacher_and_basis(sp, cache.teacher_weights[l], q_bases[l], k_bases[l]).to(device)
         x_cal = cache.load_x(l, calib_batch, device=device)
         cal_info = st.calibrate_init(ta, x_cal, ropes[l][0], ropes[l][1], masks[l], cache.skip)
@@ -586,7 +614,7 @@ def distill(
         batch_size=max(batch_size, 8),
         device=device,
     )
-    log(f"  init local: mean_layer_kl={init_local['mean_layer_kl']:.4f}")
+    log(f"  init local: mean_rel_mse={init_local['mean_rel_mse']:.5f} mean_layer_kl={init_local['mean_layer_kl']:.4f}")
 
     teacher_logps = None
     init_e2e = None
@@ -668,10 +696,9 @@ def distill(
                 for l in grp:
                     x = x_batch[l]
                     cos, sin = ropes[l]
-                    if use_triton:
-                        loss_l = _layer_step_cuda(teachers[l], students[l], x, cos, sin, skip)
-                    else:
-                        loss_l = _layer_step_fallback(teachers[l], students[l], x, cos, sin, masks[l], skip)
+                    loss_l = _layer_step_gated_mse(
+                        teachers[l], students[l], x, cos, sin, masks[l], skip, use_compile=use_compile
+                    )
                     loss_l.backward()
                     running_loss_gpu += loss_l.detach()
 
@@ -687,7 +714,7 @@ def distill(
                     dt = time.time() - t_grp
                     grp_tag = f" [g{gi + 1}/{len(groups)}]" if len(groups) > 1 else ""
                     log(
-                        f"  step {step + 1:4d}/{steps}{grp_tag} | mean_kl={avg / len(grp):.4f} | "
+                        f"  step {step + 1:4d}/{steps}{grp_tag} | rel_mse={avg / len(grp):.5f} | "
                         f"lr_mult={mult:.3f} | {1000.0 * dt / (step + 1):.1f} ms/step ({dt:.1f}s)"
                     )
 
@@ -705,9 +732,11 @@ def distill(
                         device=device,
                     )
                     if len(groups) == 1:
-                        eval_curve.append({"step": step + 1, "mean_layer_kl": ev["mean_layer_kl"]})
+                        eval_curve.append(
+                            {"step": step + 1, "mean_rel_mse": ev["mean_rel_mse"], "mean_layer_kl": ev["mean_layer_kl"]}
+                        )
                     log(
-                        f"    [eval @ {step + 1}] mean_layer_kl={ev['mean_layer_kl']:.4f} "
+                        f"    [eval @ {step + 1}] rel_mse={ev['mean_rel_mse']:.5f} kl={ev['mean_layer_kl']:.4f} "
                         f"pass={[round(ev['layers'][l]['pass'], 3) for l in grp]}"
                     )
         finally:
@@ -827,15 +856,15 @@ def _format_distill_report(m: dict, att_layers: list[int]) -> str:
         "",
         (
             f"Canonical bTGA / condition `DB` (NoPE + pinned pre-norm Q & K SiLU + per-head Hyperball `B_h` + `q_sink`, "
-            f"initialized from separate Q-ICA & K-ICA). `NorMuonH` + `NAdam` (`lr={cfg['lr']:g}`, "
-            f"WSD+rsqrt `ref={cfg['ref_steps']}`, `flat={cfg['flat_step']}`), "
+            f"initialized from separate Q-ICA & K-ICA, distilled on gated-output relative MSE). "
+            f"`NorMuonH` + `NAdam` (`lr={cfg['lr']:g}`, WSD+rsqrt `ref={cfg['ref_steps']}`, `flat={cfg['flat_step']}`), "
             f"`{cfg['steps']}` local steps × batch `{cfg['batch_size']}` ({m['train_secs']:.1f}s, {m['ms_per_step']:.1f} ms/step)."
         ),
         "",
         "## Summary",
         "",
-        "| stage | e2e KL | e2e Δloss | mean layer KL | ‖ΔWq‖/‖Wq‖ | ‖ΔWk‖/‖Wk‖ | ‖ΔB‖/‖B‖ |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| stage | e2e KL | e2e Δloss | mean rel MSE | mean layer KL | ‖ΔWq‖/‖Wq‖ | ‖ΔWk‖/‖Wk‖ | ‖ΔB‖/‖B‖ |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for label, loc_k, e2e_k in (
         ("untrained (init)", "init_local", "init_e2e"),
@@ -848,22 +877,23 @@ def _format_distill_report(m: dict, att_layers: list[int]) -> str:
         edl = f"{e2e['dloss']:+.4f}" if e2e else "—"
         dw = m["final_local"] if loc_k == "frozen_local" else loc
         lines.append(
-            f"| {label} | {ekl} | {edl} | {loc['mean_layer_kl']:.4f} | {dw['dWq']:.3f} | {dw['dWk']:.3f} | {dw['dB']:.3f} |"
+            f"| {label} | {ekl} | {edl} | {loc['mean_rel_mse']:.5f} | {loc['mean_layer_kl']:.4f} | {dw['dWq']:.3f} | {dw['dWk']:.3f} | {dw['dB']:.3f} |"
         )
 
     lines += [
         "",
         "## Per-layer metrics (frozen exported model)",
         "",
-        "| layer | init KL -> final KL | q / k pass | q / k PR | work PR | sink E | ‖ΔWq‖ / ‖ΔWk‖ / ‖ΔB‖ |",
-        "|---|---:|---|---|---:|---:|---|",
+        "| layer | init -> final rel MSE | init -> final KL | q / k pass | q / k PR | work PR | sink E | ‖ΔWq‖ / ‖ΔWk‖ / ‖ΔB‖ |",
+        "|---|---:|---:|---|---|---:|---:|---|",
     ]
     for l in att_layers:
         a0 = m["init_local"]["layers"][l]
         a1 = m["frozen_local"]["layers"][l]
         ad = m["final_local"]["layers"][l]
         lines.append(
-            f"| L{l} | {a0['kl']:.4f} -> {a1['kl']:.4f} | {a1['q_pass']:.3f} / {a1['pass']:.3f} | "
+            f"| L{l} | {a0['rel_mse']:.5f} -> {a1['rel_mse']:.5f} | {a0['kl']:.4f} -> {a1['kl']:.4f} | "
+            f"{a1['q_pass']:.3f} / {a1['pass']:.3f} | "
             f"{a1['q_pr']:.1f} / {a1['key_pr']:.1f} | {a1['work_pr']:.1f} | {a1['sink_e']*100:.1f}% | "
             f"{ad['dWq']:.3f} / {ad['dWk']:.3f} / {ad['dB']:.3f} |"
         )

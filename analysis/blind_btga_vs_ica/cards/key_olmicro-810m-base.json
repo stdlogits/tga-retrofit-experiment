@@ -1,0 +1,542 @@
+[
+  {
+    "card_id": "46cbce",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 113
+  },
+  {
+    "card_id": "514cb6",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 100
+  },
+  {
+    "card_id": "87c3ce",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 106
+  },
+  {
+    "card_id": "ab8318",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 82
+  },
+  {
+    "card_id": "fea3f6",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 4,
+    "channel": 3
+  },
+  {
+    "card_id": "b0aaf0",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 6,
+    "channel": 48
+  },
+  {
+    "card_id": "218725",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 3,
+    "channel": 73
+  },
+  {
+    "card_id": "c347fa",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 15,
+    "channel": 90
+  },
+  {
+    "card_id": "d073de",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 13,
+    "channel": 91
+  },
+  {
+    "card_id": "c673be",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 11,
+    "channel": 102
+  },
+  {
+    "card_id": "82b366",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 3,
+    "channel": 46
+  },
+  {
+    "card_id": "c92400",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 11,
+    "channel": 6
+  },
+  {
+    "card_id": "500959",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 8,
+    "channel": 35
+  },
+  {
+    "card_id": "82fe4f",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 77
+  },
+  {
+    "card_id": "cfe841",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 14,
+    "channel": 46
+  },
+  {
+    "card_id": "0911a6",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 6,
+    "channel": 45
+  },
+  {
+    "card_id": "8bb580",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 5,
+    "channel": 72
+  },
+  {
+    "card_id": "d72283",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 10,
+    "channel": 114
+  },
+  {
+    "card_id": "8a68ad",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 3,
+    "channel": 93
+  },
+  {
+    "card_id": "899093",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 2,
+    "channel": 40
+  },
+  {
+    "card_id": "f7b61b",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 23
+  },
+  {
+    "card_id": "620a34",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 12,
+    "channel": 94
+  },
+  {
+    "card_id": "8e7ba4",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 13,
+    "channel": 56
+  },
+  {
+    "card_id": "efb089",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 11,
+    "channel": 81
+  },
+  {
+    "card_id": "017b8e",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 5,
+    "channel": 3
+  },
+  {
+    "card_id": "8b08ad",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 6,
+    "channel": 93
+  },
+  {
+    "card_id": "15f816",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 5,
+    "channel": 14
+  },
+  {
+    "card_id": "f09335",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 115
+  },
+  {
+    "card_id": "cc6e40",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 10
+  },
+  {
+    "card_id": "01be75",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 12,
+    "channel": 5
+  },
+  {
+    "card_id": "7b5170",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 42
+  },
+  {
+    "card_id": "c7563c",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 6,
+    "channel": 74
+  },
+  {
+    "card_id": "924db6",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 6,
+    "channel": 99
+  },
+  {
+    "card_id": "c29108",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 14,
+    "channel": 96
+  },
+  {
+    "card_id": "1c2f15",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 2,
+    "channel": 20
+  },
+  {
+    "card_id": "2cf521",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 7,
+    "channel": 40
+  },
+  {
+    "card_id": "97d455",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 25
+  },
+  {
+    "card_id": "77e129",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 7,
+    "channel": 115
+  },
+  {
+    "card_id": "5acf6a",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 11,
+    "channel": 52
+  },
+  {
+    "card_id": "b90c7b",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 101
+  },
+  {
+    "card_id": "a4b5fe",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 13,
+    "channel": 17
+  },
+  {
+    "card_id": "9db452",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 120
+  },
+  {
+    "card_id": "1550ce",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 15,
+    "channel": 42
+  },
+  {
+    "card_id": "c160a4",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 110
+  },
+  {
+    "card_id": "60bd28",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 2,
+    "channel": 111
+  },
+  {
+    "card_id": "2737a9",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 6,
+    "channel": 103
+  },
+  {
+    "card_id": "e7f8a5",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 57
+  },
+  {
+    "card_id": "db2385",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 7,
+    "channel": 86
+  },
+  {
+    "card_id": "af9f22",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 3,
+    "channel": 79
+  },
+  {
+    "card_id": "4db057",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 47
+  },
+  {
+    "card_id": "a865a5",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 2,
+    "channel": 74
+  },
+  {
+    "card_id": "958eff",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 86
+  },
+  {
+    "card_id": "90b089",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 2,
+    "channel": 56
+  },
+  {
+    "card_id": "0f615f",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 13,
+    "channel": 65
+  },
+  {
+    "card_id": "c39c79",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 100
+  },
+  {
+    "card_id": "a3bc2c",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 4,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 14,
+    "channel": 14
+  },
+  {
+    "card_id": "7f45db",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 7,
+    "channel": 124
+  },
+  {
+    "card_id": "aa2975",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 12,
+    "channel": 106
+  },
+  {
+    "card_id": "f4c037",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 9,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 2,
+    "channel": 32
+  },
+  {
+    "card_id": "381084",
+    "model_id": "allenai/olmicro-810m-base",
+    "layer": 14,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 15,
+    "channel": 91
+  }
+]

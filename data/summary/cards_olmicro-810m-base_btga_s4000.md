@@ -1,151 +1,151 @@
-# bTGA Edge & Neuron Cards: allenai/olmicro-810m-base — `stga_qkica_pinq_sink_s4000`
+# bTGA Edge & Neuron Cards: allenai/olmicro-810m-base — `btga_s4000`
 
-Config: `bilinear=True`, `pin_q=True`, `b_sink=True`, `act=silu`, `qk_ica=True` (32 held-out docs, skip=16; pos 0 excluded from non-sink event display).
+Canonical bTGA / condition `DB` (pinned Q/K SiLU + Hyperball `B_h` + `q_sink`, Q+K ICA init; 32 held-out docs, skip=16; pos 0 excluded from non-sink event display).
 
 ## Layer 4
 
-### [TOP#1 · CROSS +] L4 h8 (kv4) `q76 → k105` | `B=+0.918` | work=0.04% | `q_rate=0.49`, `k_rate=0.47`
-- **q76** S: `-L · .L · (L · >L · =l · :L` | R: `arge · ifornia · ipop · ось · uce · icious`
-- **k105** S: `-L · (L · .L · _l · \tl · =l` | R: `ось · ifornia · ationship · arge · icious · ipop`
-- **top q76:** `.⏎⏎Lea⟦fl⟧and is a` (14.79); `⏎Leuc⟦ine⟧, histidine` (13.68); ` Go! Rock⟦ Lee⟧/Otona` (13.24)
-- **top k105:** ` arrived! And⟪ let⟫ me just tell` (7.54); ` costs. This⟪ lead⟫ to a decrease` (7.53); ` each man that⟪ l⟫aces up those` (7.26)
-- **top events:** ` Sense)⟦ lol⟧⏎⏎   ` → ` Sense)⟪ lol⟫⏎⏎   ` (A=1.00, A0=0.00); ` a massive⟦ lay⟧ off and` → ` a massive⟪ lay⟫ off and` (A=1.00, A0=0.00); `Lea⟦fl⟧and is` → `Lea⟪fl⟫and is` (A=0.61, A0=0.00)
+### [TOP#1 · +] L4 h8 (kv4) `q76 → k105` | `B=+0.973` | work=0.04% | `q_rate=0.46`, `k_rate=0.44`
+- **q76** S: `-L · *l · (l · *L · >L · "L` | R: `arge · ender · uce · icious · earning · ось`
+- **k105** S: `-L · "L · _l · .L · (L · -l` | R: `arge · icious ·  L · uce ·  l · inois`
+- **top q76:** ` need⏎To⟦ let⟧ me bust out` (15.21); ` find a massive⟦ lay⟧ off and you` (13.08); ` make Sense)⟦ lol⟧⏎⏎    And` (12.80)
+- **top k105:** ` arrived! And⟪ let⟫ me just tell` (7.92); ` and definitely is⟪ leagues⟫ better than “` (7.84); ` make Sense)⟪ lol⟫⏎⏎    And` (7.82)
+- **top events:** `⏎To⟦ let⟧ me bust` → `⏎To⟪ let⟫ me bust` (A=1.00, A0=0.00); ` Sense)⟦ lol⟧⏎⏎   ` → ` Sense)⟪ lol⟫⏎⏎   ` (A=1.00, A0=0.00); ` a massive⟦ lay⟧ off and` → ` a massive⟪ lay⟫ off and` (A=1.00, A0=0.00)
 
-### [TOP#2 · CROSS +] L4 h8 (kv4) `q50 → k108` | `B=+0.875` | work=0.04% | `q_rate=0.47`, `k_rate=0.43`
-- **q50** S: `-S · _S · \tS · (S · SS ·  SS` | R: `pherd · ftware · @s · (SS · +S · ively`
-- **k108** S: `-S · \tS · _S · "S · (S · SS` | R: `@s · ftware · (SS · ive · ively · +S`
-- **top q50:** ` Shin•Se⟦ish⟧un Sonom` (15.88); ` his debut at⟦ SX⟧SW with two` (14.44); ` excess⏎Ser⟦ine⟧ excess⏎P` (14.30)
-- **top k108:** ` Shin•Se⟪ish⟫un Sonom` (7.98); ` to sat-⟪ is⟫fy everyone if` (7.67); ` way that Sterling⟪'s⟫ speech would have` (7.17)
-- **top events:** `•Se⟦ish⟧un Son` → `•Se⟪ish⟫un Son` (A=0.96, A0=0.00); ` debut at⟦ SX⟧SW with` → ` debut at⟪ SX⟫SW with` (A=0.97, A0=0.00); `⏎Ser⟦ine⟧ excess⏎` → `⏎Ser⟪ine⟫ excess⏎` (A=0.99, A0=0.00)
+### [TOP#2 · +] L4 h8 (kv4) `q77 → k41` | `B=+0.777` | work=0.03% | `q_rate=0.46`, `k_rate=0.43`
+- **q77** S: `/the · :The · THE · _the · /The · -the` | R: `ually · ting · ioned · oret · oretical · arily`
+- **k41** S: `:The ·  theoretical · /the · _the · /The · -the` | R: `ually · orical · ical · ORY · inner · aney`
+- **top q77:** ` the allure of⟦ the⟧ ocean and its` (15.07); ` Peyton Manning of⟦ the⟧ OHL in` (14.41); ` the nature of⟦ the⟧ film from being` (14.11)
+- **top k41:** ` when I read⟪ the⟫ introduction, it` (8.32); ` burdens associated with⟪ the⟫ additional heat exposure` (7.78); `." That's⟪ the⟫ Canadian way,` (7.74)
+- **top events:** ` allure of⟦ the⟧ ocean and` → ` allure of⟪ the⟫ ocean and` (A=0.96, A0=0.00); ` associated with⟦ the⟧ additional heat` → ` associated with⟪ the⟫ additional heat` (A=0.97, A0=0.00); ` they view⟦ the⟧ world.` → ` they view⟪ the⟫ world.` (A=1.00, A0=0.00)
 
-### [TOP#3 · CROSS +] L4 h8 (kv4) `q29 → k52` | `B=+0.914` | work=0.03% | `q_rate=0.48`, `k_rate=0.46`
-- **q29** S: `/f · ,f · .F · .f · -F · /F` | R: `gerald · actors · abric · amentals · ahrenheit · CEPTION`
-- **k52** S: `/f · /F · -F · .F · >F · ,f` | R: `rst · amentals · uzzy · tek · gerald · :F`
-- **top q29:** ` G N •⟦ F⟧ A L L` (13.91); ` products of factory⟦-f⟧armed livestock.` (13.30); ` may grow from⟦ f⟧leshy roots` (12.62)
-- **top k52:** ` gotten more sophisticated⟪ for⟫ kids, and` (7.66); ` New York.⟪ For⟫ the vast majority` (7.54); ` products of factory⟪-f⟫armed livestock.` (7.05)
-- **top events:** ` operators f⟦nd⟧ing success` → ` operators f⟪nd⟫ing success` (A=0.90, A0=0.00); ` York.⟦ For⟧ the vast` → ` York.⟪ For⟫ the vast` (A=0.89, A0=0.00); ` grow from⟦ f⟧leshy` → ` grow from⟪ f⟫leshy` (A=0.38, A0=0.00)
+### [TOP#3 · +] L4 h8 (kv4) `q29 → k52` | `B=+0.910` | work=0.03% | `q_rate=0.46`, `k_rate=0.43`
+- **q29** S: `-F · /F · /f · .F ·  CF · (F` | R: `ahrenheit ·  F · rence · ,F · uset · CEPTION`
+- **k52** S: `/F · -F · /f · .F · >F · (F` | R: `uzzy · :F ·  F · ament · tek · amental`
+- **top q29:** `Donald Sterling,⟦ Free⟧ Speech, and` (13.22); ` tourism,”5⟦ for⟧ several reasons.` (12.47); ` contains proper references⟦ for⟧ that claim against` (12.30)
+- **top k52:** ` together, I⟪ found⟫ out that solar` (8.22); ` known each other⟪ for⟫ 11 years` (7.70); ` leave, so⟪ for⟫ him to be` (7.56)
+- **top events:** `, I⟦ found⟧ out that` → `, I⟪ found⟫ out that` (A=0.99, A0=0.00); `,”5⟦ for⟧ several reasons` → `,”5⟪ for⟫ several reasons` (A=0.99, A0=0.00); `. The⟦ fact⟧ or process` → `. The⟪ fact⟫ or process` (A=0.99, A0=0.00)
 
-### [TOP#4 · CROSS +] L4 h8 (kv4) `q104 → k95` | `B=+0.984` | work=0.03% | `q_rate=0.44`, `k_rate=0.41`
-- **q104** S: `CC · cc · <C · (C · >C · -C` | R: `.IC · addAction · loser · =C · (C · :C`
-- **k95** S: `CC · cc · >C · <C · "C · -C` | R: `.IC · addAction · loser · zar · @c · (CC`
-- **top q104:** ` late Carl C⟦.⟧ Pfeiffer` (16.43); ` Normal by Courtney⟦ C⟧. Stevens.` (16.37); `fe945920⟦c⟧_b (1` (15.07)
-- **top k95:** ` by Courtney C⟪.⟫ Stevens. I` (8.00); `. This mush⟪ c⟫logged the drill` (7.42); ` late Carl C⟪.⟫ Pfeiffer` (7.38)
-- **top events:** ` by Courtney⟦ C⟧. Stevens` → ` by Courtney⟪ C⟫. Stevens` (A=0.95, A0=0.00); ` Carl C⟦.⟧ Pfe` → ` Carl C⟪.⟫ Pfe` (A=0.98, A0=0.00); `945920⟦c⟧_b (` → `945920⟪c⟫_b (` (A=1.00, A0=0.00)
+### [TOP#4 · +] L4 h8 (kv4) `q115 → k85` | `B=+0.949` | work=0.03% | `q_rate=0.46`, `k_rate=0.42`
+- **q115** S: `-b · -B · .B · \tb · /B · [B` | R: `elow · rest · urst · ween · jamin · hud`
+- **k85** S: `-b · -B · \tb · \tB · .B · /B` | R: `aseline · ween · elow ·  YE · iful · urst`
+- **top q115:** `. Hobo⟦ Brazil⟧ (Brazil edition` (13.92); ` but I,⟦ babe⟧, I’m` (13.48); ` in Communication⏎⏎⟦Back⟧ to: Business` (13.26)
+- **top k85:** ` but on a⟪ basic⟫ level, I` (7.57); `-learning is nothing⟪ but⟫ a new coat` (7.47); ` itself is in⟪ bed⟫ with Leaf organization` (7.07)
+- **top events:** ` on a⟦ basic⟧ level,` → ` on a⟪ basic⟫ level,` (A=1.00, A0=0.00); ` I,⟦ babe⟧, I` → ` I,⟪ babe⟫, I` (A=0.99, A0=0.00); `especially if⟦ birth⟧ control was` → `especially if⟪ birth⟫ control was` (A=1.00, A0=0.00)
 
-### [TOP#5 · CROSS +] L4 h8 (kv4) `q122 → k0` | `B=+0.934` | work=0.03% | `q_rate=0.46`, `k_rate=0.44`
-- **q122** S: `(d · /d · -d · (D · _d · [D` | R: `ementia · ughters · ifferent · icate · avenport · icts`
-- **k0** S: `-d · (d · (D · [D · -D · /d` | R: `ementia · ughters · @d · icts · ughter · icate`
-- **top q122:** ` I had my⟦ dd⟧ on clomid` (14.61); `teome ⟦d⟧ynamics and control` (13.98); ` A N T⟦ D⟧ E V E` (13.86)
-- **top k0:** ` as well as⟪ did⟫ not like the` (7.48); `élissa D⟪és⟫ormeaux` (7.41); ` this situation!⟪ Don⟫'t hate me` (7.35)
-- **top events:** `issa D⟦és⟧orme` → `issa D⟪és⟫orme` (A=0.98, A0=0.00); `ome ⟦d⟧ynamics and` → `ome ⟪d⟫ynamics and` (A=0.99, A0=0.00); ` had my⟦ dd⟧ on cl` → ` had my⟪ dd⟫ on cl` (A=0.79, A0=0.00)
+### [TOP#5 · +] L4 h8 (kv4) `q122 → k0` | `B=+0.973` | work=0.03% | `q_rate=0.45`, `k_rate=0.43`
+- **q122** S: `.D · (d · -d · ,d · /d · DD` | R: `ifferent · ementia · ughters · imensional · icate · uct`
+- **k0** S: `(d · >D · -d · /d · .D · -D` | R: `ementia · istinguished · icts · icate · ughter · ughters`
+- **top q122:** `élissa D⟦és⟧ormeaux` (13.73); `33 and I⟦ don⟧'t ovulate` (13.21); `, beginning by⟦ describing⟧ the problem and` (12.48)
+- **top k0:** `. I definitely⟪ do⟫ think solar energy` (8.58); `33 and I⟪ don⟫'t ovulate` (8.41); ` I mean he⟪ did⟫ do something stupid` (7.85)
+- **top events:** ` I definitely⟦ do⟧ think solar` → ` I definitely⟪ do⟫ think solar` (A=1.00, A0=0.00); ` and I⟦ don⟧'t ov` → ` and I⟪ don⟫'t ov` (A=1.00, A0=0.00); `issa D⟦és⟧orme` → `issa D⟪és⟫orme` (A=0.98, A0=0.00)
 
-### [TOP#6 · CROSS +] L4 h8 (kv4) `q49 → k64` | `B=+0.992` | work=0.03% | `q_rate=0.48`, `k_rate=0.45`
-- **q49** S: `-M · .M · (m · \tm · -m · (M` | R: `.exports · ature · ioned · ufact · ller · ultip`
-- **k64** S: `-M · \tm · -m · (m · .M · (M` | R: `ioned · .exports · ufact · ature · orca · angelo`
-- **top q49:** `and math⟦ematic⟧al modeling.` (14.23); ` O P M⟦ E⟧ N T +` (14.00); `avares as⟦ M⟧iley Cyrus is` (13.32)
-- **top k64:** ` primary platform.⟪ More⟫ information about the` (7.58); ` $ign.⟪ More⟫ recent than that` (7.46); `body please tell⟪ me⟫ where my baby` (7.31)
-- **top events:** ` P M⟦ E⟧ N T` → ` P M⟪ E⟫ N T` (A=0.99, A0=0.00); `res as⟦ M⟧iley Cyrus` → `res as⟪ M⟫iley Cyrus` (A=1.00, A0=0.00); ` math⟦ematic⟧al modeling` → ` math⟪ematic⟫al modeling` (A=0.98, A0=0.00)
+### [TOP#6 · +] L4 h8 (kv4) `q84 → k29` | `B=+0.945` | work=0.03% | `q_rate=0.45`, `k_rate=0.43`
+- **q84** S: `_P · >P · -P · /P · \tP · (P` | R: `ions · ionate · andre · agens ·  P · ion`
+- **k29** S: `-P · >P · (P · /P · _P · \tp` | R: `=P ·  P · agens · [P · idon · .getP`
+- **top q84:** ` a toothed⟦ platform⟧ at the center` (13.70); `⏎⏎By William⟦ Pe⟧acock, Es` (13.61); ` performances, Pepsi⟦ producers⟧ reached out to` (13.29)
+- **top k29:** ` microscopic media attention⟪ puts⟫ on full display` (7.15); `Certainly, price⟪ point⟫ for kids is` (6.75); ` to help the⟪ process⟫. If bacteria` (6.51)
+- **top events:** `, Pepsi⟦ producers⟧ reached out` → `, Pepsi⟪ producers⟫ reached out` (A=1.00, A0=0.00); `) will⟦ predict⟧ably detect` → `) will⟪ predict⟫ably detect` (A=1.00, A0=0.00); ` help the⟦ process⟧. If` → ` help the⟪ process⟫. If` (A=0.98, A0=0.00)
 
-#### Top `b_sink` key targets (L4)
-- h8 (kv4) `k127` | `b_sink=+7.252` | `k_rate=0.52` | S: ` understandably ·  largely ·  onstage ·  endlessly ·  arguably ·  supposedly` | R: `dio · dap · áo · inki · abbage · \xa0\n`
-- h8 (kv4) `k68` | `b_sink=+5.568` | `k_rate=0.53` | S: `ónica ·  Parkway ·  Venezuelan · uncia · ücken ·  Maduro` | R: ` Upon ·    ·  Rest ·  abbreviated · ¹ · OUS`
-- h3 (kv1) `k105` | `b_sink=+4.478` | `k_rate=0.43` | S: `\tthe ·  This · This ·  These · \tThe ·  THIS` | R: `ANA · gne ·  так · assy ·  â · ette`
+#### Top `q_sink` key targets (L4)
+- h8 (kv4) `k88` | `q_sink=-6.445` | `k_rate=0.48` | S: `-no · -O · (it · .N · Even · \ta` | R: `iter · ce · t · ake · il · self`
+- h3 (kv1) `k105` | `q_sink=+3.875` | `k_rate=0.39` | S: `nThe · >The ·  The · The · \tthe · \tThe` | R: `oretical · brig · tran · opr ·  slightest · fts`
+- h8 (kv4) `k68` | `q_sink=+3.379` | `k_rate=0.47` | S: `utsche · overe · ónica · pathname · asio · igar` | R: `entre · ® · dale · ™ · dorf ·  (.`
 
 ## Layer 9
 
-### [TOP#1 · CROSS +] L9 h13 (kv6) `q99 → k51` | `B=+0.340` | work=0.02% | `q_rate=0.59`, `k_rate=0.52`
-- **q99** S: ` largely ·  hopefully ·  basically ·  supposedly ·  probably ·  somewhat` | R: ` the ·  our ·  those · ered ·  a ·  these`
-- **k51** S: ` hopefully ·  largely ·  mainly ·  radically ·  supposedly ·  arguably` | R: ` \n · -date ·  &# · `` · &# · egov`
-- **top q99:** ` gymnastics party⟦ with⟧ all her friends` (7.72); ` decades of debate⟦ and⟧ proselyt` (6.79); ` rebuttals⟦ to⟧ each one of` (6.72)
-- **top k51:** ` hard to resist⟪⏎⏎⟫Gabrielle` (3.21); ` and orchids⟪.⏎⏎⏎⟫    Lilies` (2.87); ` of a Uran⟪us⟫ transit. When` (2.83)
-- **top events:** `astics party⟦ with⟧ all her` → ` have a⟪ gymn⟫astics party` (A=0.06, A0=0.77); ` experiencing it⟦’s⟧ own ground` → ` of ‘⟪potential⟫’, like` (A=0.02, A0=0.92); `. There⟦ was⟧ just a` → `, the⟪ weakest⟫ book in` (A=0.01, A0=0.89)
+### [TOP#1 · +] L9 h2 (kv1) `q51 → k75` | `B=+0.738` | work=0.01% | `q_rate=0.47`, `k_rate=0.46`
+- **q51** S: `RL ·  RL · rl · RR · \tR ·  LR` | R: `bow · ocity · fully · 复 · abouts · ighth`
+- **k75** S: ` RL · rl ·  river · River ·  River ·  rl` | R: `ies · RU · heed ·  and · back · errs`
+- **top q51:** ` themes for N⟦AR⟧UTO, but` (13.28); `Reasons to⟦ Re⟧consider Building ` (13.09); `elle Marion-R⟦iv⟧ard and Alexandre` (12.47)
+- **top k75:** ` sculptures.⏎R⟪it⟫ualized sexual` (6.51); ` yet at the⟪ Raw⟫ Artist Dallas Season` (6.00); ` out. Think⟪ rope⟫ climbing and swinging` (5.75)
+- **top events:** ` at the⟦ Raw⟧ Artist Dallas` → ` at the⟪ Raw⟫ Artist Dallas` (A=0.98, A0=0.00); `.⏎R⟦it⟧ualized` → ` and read⟪ Rita⟫ Baner` (A=0.95, A0=0.01); `. Think⟦ rope⟧ climbing and` → `. Think⟪ rope⟫ climbing and` (A=0.99, A0=0.00)
 
-### [TOP#2 · CROSS +] L9 h12 (kv6) `q36 → k51` | `B=+0.352` | work=0.02% | `q_rate=0.57`, `k_rate=0.52`
-- **q36** S: ` only ·  also ·  just ·  currently ·  already ·  thus` | R: ` the ·  future ·  one ·  subsequent ·  its ·  an`
-- **k51** S: ` hopefully ·  largely ·  mainly ·  radically ·  supposedly ·  arguably` | R: ` \n · -date ·  &# · `` · &# · egov`
-- **top q36:** ` describing the problem⟦ and⟧ reviewing the factors` (7.41); ` well-established system⟦ to⟧ study proteins and` (6.53); ` of the ocean⟦ and⟧ its ecology.` (5.78)
-- **top k51:** ` hard to resist⟪⏎⏎⟫Gabrielle` (3.21); ` and orchids⟪.⏎⏎⏎⟫    Lilies` (2.87); ` of a Uran⟪us⟫ transit. When` (2.83)
-- **top events:** ` the series⟦ and⟧ is about` → ` the series⟪ and⟫ is about` (A=0.02, A0=0.93); ` the problem⟦ and⟧ reviewing the` → ` beginning by⟪ describing⟫ the problem` (A=0.12, A0=0.74); ` the book⟦,⟧ but I` → ` the book⟪,⟫ but I` (A=0.02, A0=0.86)
+### [TOP#2 · +] L9 h2 (kv1) `q63 → k39` | `B=+0.719` | work=0.01% | `q_rate=0.47`, `k_rate=0.47`
+- **q63** S: ` AE · AE ·  ASE ·  IA · א ·  IE` | R: `uated · annis · ureka · eft · gre · erator`
+- **k39** S: `Analy ·  Identity ·  Analy ·  evolutionary ·  Origin ·  Innovative` | R: `ment · атор · /dis · ance · ive · /ex`
+- **top q63:** ` the study.⏎⏎⟦Equ⟧ipped with this` (12.10); `2022).⟦ An⟧ amphipath` (10.69); `. The IN⟦SE⟧KT bureau +` (10.47)
+- **top k39:** ` be necessary for⟪ intra⟫-venous` (6.32); ` adapt, said⟪ Ana⟫ Vicedo` (6.08); ` enough to warrant⟪ epidemi⟫ologic investigation.` (6.06)
+- **top events:** `, said⟦ Ana⟧ Viced` → `, said⟪ Ana⟫ Viced` (A=0.97, A0=0.01); ` for intra⟦-⟧venous` → ` necessary for⟪ intra⟫-ven` (A=0.90, A0=0.00); ` Martin (⟦Alex⟧andre Land` → `ard and⟪ Alexandre⟫ Landry` (A=0.89, A0=0.00)
 
-### [TOP#3 · CROSS +] L9 h12 (kv6) `q0 → k29` | `B=+0.318` | work=0.02% | `q_rate=0.46`, `k_rate=0.50`
-- **q0** S: ` approximation ·  responsiveness ·  nanoparticles ·  horsepower ·  interpretation ·  cornerstone` | R: `; ·  which ·  from · , · .\n ·  when`
-- **k29** S: ` elsewhere ·  broader ·  sophistication ·  simpler ·  underway ·  plentiful` | R: `wick ·  Buck ·  buck · olia · side ·  Chall`
-- **top q0:** `Subculture edition⟦ only⟧)⏎  ` (14.47); `uteinizing⟦ hormone⟧) Which are` (13.61); `), trampoline⟦ time⟧, obstacle course` (13.61)
-- **top k29:** ` is no joke⟪ haha⟫⏎6.` (5.44); ` order book dynamics⟪?⏎⏎⟫When you answer` (5.21); ` a new issue⟪ is⟫ called a “` (4.95)
-- **top events:** ` in this⟦ situation⟧! Don` → ` no joke⟪ haha⟫⏎6` (A=0.35, A0=0.13); ` in cocktail⟦ recipes⟧⏎⏎Raw` → ` egg whites⟪ in⟫ cocktail recipes` (A=0.05, A0=0.83); ` of unknown⟦ cause⟧" is` → ` of unknown⟪ cause⟫" is` (A=0.11, A0=0.56)
+### [TOP#3 · +] L9 h2 (kv1) `q116 → k43` | `B=+0.719` | work=0.01% | `q_rate=0.45`, `k_rate=0.48`
+- **q116** S: ` ss · -S · \tS · "S ·  Sys · (S` | R: `col · olta · obel · @s · bite · ive`
+- **k43** S: ` ss · (xs ·  stages · sw · "S · Sch` | R: ` S · \tS · /S · +S ·  SS · >S`
+- **top q116:** ` have to sat⟦-⟧ isfy everyone` (13.04); ` Raphael (S⟦é⟧bastien Ric` (12.66); ` him.⏎⏎(S⟦er⟧iously, anything` (12.41)
+- **top k43:** ` Raphael (S⟪é⟫bastien Ric` (7.03); `ysis therapy⏎⟪Ser⟫otonin imbalance⏎` (6.97); ` his debut at⟪ SX⟫SW with two` (6.67)
+- **top events:** ` (S⟦é⟧bastien` → ` (S⟪é⟫bastien` (A=0.91, A0=0.00); ` excess⏎⟦Ser⟧ine excess` → ` excess⏎⟪Ser⟫ine excess` (A=0.90, A0=0.01); ` debut at⟦ SX⟧SW with` → ` debut at⟪ SX⟫SW with` (A=0.96, A0=0.02)
 
-### [TOP#4 · CROSS +] L9 h7 (kv3) `q74 → k66` | `B=+0.443` | work=0.02% | `q_rate=0.50`, `k_rate=0.43`
-- **q74** S: ` overpower ·  fueled ·  heavily ·  intense ·  lacked ·  intensely` | R: `nut · ihad · illing · ushman · ulin · hydro`
-- **k66** S: ` transmitted ·  protein ·  transmit ·  QB · theta ·  nuclei` | R: `{' ·  etc · etc ·  (' · kul · Tonight`
-- **top q74:** ` of the flower⟦ that⟧ holds the pollen` (18.08); `elimination of⟦ non⟧-functional proteins etc` (14.06); `, and myriad⟦ potential⟧ victims.⏎ ` (13.87)
-- **top k66:** `le-stim⟪ulating⟫ hormone) followed` (5.42); `O (mono⟪amine⟫ oxidase)⏎` (5.39); ` have six st⟪am⟫ens within each` (4.70)
-- **top events:** `licle⟦-st⟧imulating` → `ollic⟪le⟫-stim` (A=0.35, A0=0.01); ` holds the⟦ pollen⟧.⏎⏎⏎   ` → ` holds the⟪ pollen⟫.⏎⏎⏎   ` (A=0.82, A0=0.01); `, bid⟦/⟧ask vs` → ` compressed,⟪ bid⟫/ask` (A=0.77, A0=0.05)
+### [TOP#4 · +] L9 h2 (kv1) `q0 → k25` | `B=+0.477` | work=0.01% | `q_rate=0.45`, `k_rate=0.46`
+- **q0** S: ` agricultural ·  agriculture ·  therapy ·  authentication ·  religious ·  Agricultural` | R: ` sector · men · women ·  mode ·  genre · sector`
+- **k25** S: ` agricultural ·  homosexual ·  musical ·  sports ·  musicians ·  musician` | R: `-related · -intensive · /music ·  genre · related · okes`
+- **top q0:** ` their security.⏎⏎⟦Military⟧ changes⏎⏎The` (12.08); ` Muse, an⟦ arts⟧ center for the` (10.77); ` of school-based⟦ athletic⟧ games. "` (10.51)
+- **top k25:** ` wrong, since⟪ hockey⟫ is played on` (6.84); ` nation’s marine⟪ fisheries⟫.” Here you` (6.61); ` conservation of the⟪ prote⟫ostasis control` (6.60)
+- **top events:** ` torture the⟦ hockey⟧/pop music` → ` torture the⟪ hockey⟫/pop music` (A=0.46, A0=0.00); ` of the⟦ hockey⟧ universe.` → ` vintage-era⟪ hockey⟫. What` (A=0.31, A0=0.00); ` Colombia's⟦ military⟧ incursion` → ` Colombia's⟪ military⟫ incursion` (A=0.37, A0=0.00)
 
-### [TOP#5 · CROSS −] L9 h12 (kv6) `q110 → k51` | `B=-0.367` | work=0.02% | `q_rate=0.69`, `k_rate=0.52`
-- **q110** S: ` tub · =t · ,D · ,F · _future · _basis` | R: `/off ·  unp · OF ·  phases ·  off · tbl`
-- **k51** S: ` hopefully ·  largely ·  mainly ·  radically ·  supposedly ·  arguably` | R: ` \n · -date ·  &# · `` · &# · egov`
-- **top q110:** ` the team isn⟦'t⟧, and no` (14.88); ` your model and⟦ data⟧ used to run` (12.85); ` an unwelcome⟦ experience⟧ as your husband` (12.67)
-- **top k51:** ` hard to resist⟪⏎⏎⟫Gabrielle` (3.21); ` and orchids⟪.⏎⏎⏎⟫    Lilies` (2.87); ` of a Uran⟪us⟫ transit. When` (2.83)
-- **top events:** ` off like⟦ water⟧ off a` → ` big deal⟪ and⟫ that they` (A=0.02, A0=0.78); `. Think⟦ rope⟧ climbing and` → `melets⟪ to⟫ order and` (A=0.05, A0=0.71); ` including rebut⟦t⟧als to` → `'m including⟪ rebut⟫tals` (A=0.04, A0=0.85)
+### [TOP#5 · +] L9 h2 (kv1) `q39 → k78` | `B=+0.719` | work=0.01% | `q_rate=0.44`, `k_rate=0.50`
+- **q39** S: `"C · >C · >c · CC ·  CC ·  cc` | R: `ypse · ulu · dar · don · fish · mate`
+- **k78** S: ` chronic ·  c · "C · Co ·  Chronic ·  co` | R: `#c · ,c · Cc · eros · oint · pus`
+- **top q39:** ` late Carl C⟦.⟧ Pfeiffer` (12.98); ` $140⏎⏎⟦C⟧ubby inspiration⏎⏎` (12.72); `itsu Ebisu⟦ Chu⟧ugaku –` (12.52)
+- **top k78:** ` way, like⟪ cr⟫abs, pulling` (7.12); ` some time with⟪ c⟫-store development and` (6.83); ` cocktail.⏎⏎C⟪ock⟫tails like the` (6.81)
+- **top events:** ` place like⟦ Chuck⟧ E.` → ` place like⟪ Chuck⟫ E.` (A=0.95, A0=0.01); ` Carl C⟦.⟧ Pfe` → ` the late⟪ Carl⟫ C.` (A=0.87, A0=0.00); ` while C⟦yp⟧ripedium` → ` while C⟪yp⟫ripedium` (A=0.90, A0=0.00)
 
-### [TOP#6 · CROSS +] L9 h13 (kv6) `q26 → k51` | `B=+0.256` | work=0.01% | `q_rate=0.49`, `k_rate=0.52`
-- **q26** S: ` spirituality ·  innovate ·  emotion ·  solidarity ·  lifestyle ·  romance` | R: ` and · -based ·  based · -related ·  which · -only`
-- **k51** S: ` hopefully ·  largely ·  mainly ·  radically ·  supposedly ·  arguably` | R: ` \n · -date ·  &# · `` · &# · egov`
-- **top q26:** ` to convert your⟦ energy⟧ to use regular` (12.58); `s.⏎Increased⟦ behavioral⟧ deterioration occurs and` (11.31); ` as an epidemi⟦ologic⟧ tool (1` (10.80)
-- **top k51:** ` hard to resist⟪⏎⏎⟫Gabrielle` (3.21); ` and orchids⟪.⏎⏎⏎⟫    Lilies` (2.87); ` of a Uran⟪us⟫ transit. When` (2.83)
-- **top events:** ` convert your⟦ energy⟧ to use` → ` composting⟪ toilet⟫, and` (A=0.02, A0=0.79); ` And the⟦ story⟧ continues.` → ` This book⟪ dragged⟫ on and` (A=0.02, A0=0.74); `Disper⟦ceptions⟧ of unknown` → ` of “⟪Sch⟫izophrenia` (A=0.02, A0=0.90)
+### [TOP#6 · +] L9 h2 (kv1) `q82 → k55` | `B=+0.660` | work=0.01% | `q_rate=0.47`, `k_rate=0.50`
+- **q82** S: ` PF · PF · ,P · prop · /P ·  prop` | R: `asant · lox · /P · 送 · essional · illon`
+- **k55** S: ` PF ·  Prop ·  prop · prop · PF · Prop` | R: ` P · ylon · rais · .P · aster · rik`
+- **top q82:** `0 Bergen⏎⏎⟦pro⟧teome ` (13.93); ` the love of⟦ pe⟧at, can` (13.66); `ine excess⏎⟦P⟧rolactin` (13.25)
+- **top k55:** ` C. P⟪fe⟫iffer, Ph` (6.85); ` poor man's⟪ por⟫ridge fit for` (6.64); ` message overall.⏎⟪Pers⟫pectives vary from` (6.50)
+- **top events:** `. P⟦fe⟧iffer,` → `. P⟪fe⟫iffer,` (A=0.96, A0=0.01); ` man's⟦ por⟧ridge fit` → ` man's⟪ por⟫ridge fit` (A=0.90, A0=0.01); ` Bergen⏎⏎⟦pro⟧teome` → ` Bergen⏎⏎⟪pro⟫teome` (A=0.87, A0=0.07)
 
-#### Top `b_sink` key targets (L9)
-- h13 (kv6) `k51` | `b_sink=+4.076` | `k_rate=0.52` | S: ` hopefully ·  largely ·  mainly ·  radically ·  supposedly ·  arguably` | R: ` \n · -date ·  &# · `` · &# · egov`
-- h4 (kv2) `k65` | `b_sink=+3.197` | `k_rate=0.51` | S: ` harsh ·  Harr ·  shitty ·  thinks ·  hates ·  hips` | R: `’s · iest · liest · able · idl · ests`
-- h12 (kv6) `k117` | `b_sink=+3.934` | `k_rate=0.50` | S: ` namely ·  combines ·  compares ·  obtains ·  ive ·  compare` | R: ` aup · ayers · ops · otropic ·  prec · quel`
+#### Top `q_sink` key targets (L9)
+- h4 (kv2) `k65` | `q_sink=+3.554` | `k_rate=0.41` | S: `]))\r\n · }))\n · "]). · ))\r\n · )]\n\n · )]\r\n` | R: ` nevertheless ·  consequently ·  furthermore · etheless · opro ·  way`
+- h4 (kv2) `k85` | `q_sink=+2.972` | `k_rate=0.55` | S: ` ive ·  everytime ·  wanna · _own ·  strive ·  mankind` | R: `复 · -leading · liest ·  aka ·  refer · )'`
+- h12 (kv6) `k117` | `q_sink=+3.542` | `k_rate=0.50` | S: `.They · .She · .It · .There · They · ;.` | R: `fois · odial · emo · ocr · _ground · cha`
 
 ## Layer 14
 
-### [TOP#1 · CROSS +] L14 h10 (kv5) `q47 → k37` | `B=+0.555` | work=0.02% | `q_rate=0.56`, `k_rate=0.42`
-- **q47** S: ` vs · \tv ·  sp · อ ·  inv · ап` | R: `½ · ¼ · .x · .% · · · +)`
-- **k37** S: `Thr ·  shim ·  Thr · -Trump · emm ·  Stef` | R: `1 · 3 · 5 · 2 · 4 · 25`
-- **top q47:** `1 to ⟦1⟧.3 mill` (12.91); ` desired format.⏎⏎⟦E⟧ID Johnson JR` (10.86); ` by about ⟦1⟧C, which` (10.54)
-- **top k37:** ` operations. On⟪ ⟫14 August,` (9.05); `K views and⟪ ⟫200+ comments` (8.79); `  Matt Jun⟪ ⟫4 '09` (8.77)
-- **top events:** ` to ⟦1⟧.3` → ` in about⟪ ⟫1.` (A=0.46, A0=0.00); ` at ⟦3⟧,500` → `. On⟪ ⟫14 August` (A=0.28, A0=0.00); ` about ⟦1⟧C,` → ` first of⟪ ⟫30 co` (A=0.65, A0=0.00)
+### [TOP#1 · +] L14 h9 (kv4) `q100 → k105` | `B=+0.680` | work=0.02% | `q_rate=0.48`, `k_rate=0.48`
+- **q100** S: `41 · .B · FE · (position · .List · 39` | R: ` part ·  parte ·  another · part ·  a ·  something`
+- **k105** S: `')] · (status · _RULE · )): · ()] · ()))\n\n` | R: ` made ·  choice · made ·  reason · -made · ifiable`
+- **top q100:** ` such as this⟦ are⟧ very tough to` (11.34); `. Being broke⟦ is⟧ no joke haha` (10.31); ` the title role⟦ was⟧ a risk that` (10.31)
+- **top k105:** ` it if it⟪ was⟫ a production server` (7.54); `Understanding your destiny⟪ is⟫ vital to forecasting` (7.39); ` the title role⟪ was⟫ a risk that` (6.88)
+- **top events:** ` title role⟦ was⟧ a risk` → ` title role⟪ was⟫ a risk` (A=0.80, A0=0.00); ` on food⟦ is⟧ rated at` → ` on food⟪ is⟫ rated at` (A=0.43, A0=0.00); ` as this⟦ are⟧ very tough` → ` as this⟪ are⟫ very tough` (A=0.50, A0=0.00)
 
-### [TOP#2 · CROSS +] L14 h9 (kv4) `q81 → k63` | `B=+0.613` | work=0.02% | `q_rate=0.43`, `k_rate=0.45`
-- **q81** S: ` mainly ·  solely ·  totally · ’ve ·  often ·  hugely` | R: ` actually ·  decl ·  make ·  either ·  reco · enames`
-- **k63** S: ` vastly ·  largely ·  arguably ·  mainly ·  desperately ·  supposedly` | R: ` actually ·  either ·  always · /or ·  be · nt`
-- **top q81:** ` it is possible⟦ to⟧ bring the raw` (9.03); `, I tried⟦ to⟧ get the girls` (8.84); ` you can do⟦ to⟧ not fall off` (8.79)
-- **top k63:** ` would be able⟪ to⟫ save his furniture` (6.90); ` a wood screw⟪ could⟫ go into and` (6.31); ` you can do⟪ to⟫ not fall off` (6.31)
-- **top events:** ` little things⟦ can⟧ go a` → ` little things⟪ can⟫ go a` (A=0.77, A0=0.00); ` cranium⟦ could⟧ have seen` → ` cranium⟪ could⟫ have seen` (A=0.76, A0=0.00); ` to define⟦ and⟧ explain each` → ` to define⟪ and⟫ explain each` (A=0.76, A0=0.00)
+### [TOP#2 · +] L14 h12 (kv6) `q5 → k73` | `B=+0.268` | work=0.02% | `q_rate=0.39`, `k_rate=0.38`
+- **q5** S: `Gr ·  Р ·  Sq ·  Gol · STIT · Sk` | R: `its · rome · resh · an · Ã · in`
+- **k73** S: ` décor ·  headline ·  trajectory · channel ·  regime ·  characterization` | R: `1 · 5 · 0 · ** · 9 · 20`
+- **top q5:** `/B⏎   ⟦ ⟧5006 Bergen` (13.00); `นปี⟦เ⟧กิด` (11.18); ` Shelagh Jan⟦ ⟧15 '13` (10.97)
+- **top k73:** ` (1 in⟪ ⟫3,000` (7.36); ` a difference of⟪ ⟫35” to` (7.12); `K views and⟪ ⟫200+ comments` (7.05)
+- **top events:** ` more than⟦ ⟧400 %` → ` more than⟪ ⟫400 %` (A=0.64, A0=0.00); ` more than⟦ ⟧30,` → ` more than⟪ ⟫30,` (A=0.91, A0=0.00); ` Matt Jun⟦ ⟧4 '` → ` Matt Jun⟪ ⟫4 '` (A=0.65, A0=0.00)
 
-### [TOP#3 · CROSS +] L14 h9 (kv4) `q24 → k0` | `B=+0.781` | work=0.01% | `q_rate=0.54`, `k_rate=0.54`
-- **q24** S: ` rhythms ·  danced ·  dance ·  vibrant ·  empowerment ·  empowering` | R: ` rhyth ·  middle · lets ·  medium · (({ · imitives`
-- **k0** S: ` dance ·  Flower ·  feminine ·  women · movement ·  flower` | R: `</ ·  <? ·  rhyth · oppable · theme · '</`
-- **top q24:** ` This family includes⟦ hy⟧acinths,` (9.68); `1. Go⟦!⟧ Go! Here` (7.46); `, with menu⟦ options⟧ available to children` (7.42)
-- **top k0:** `ily flower.⟪ Instead⟫, an orch` (5.90); ` of restaurants to⟪ bring⟫ kids in has` (5.47); ` Look for a⟪ prolonged⟫ Saturn transit.` (5.26)
-- **top events:** ` family includes⟦ hy⟧acinths` → ` family includes⟪ hy⟫acinths` (A=0.97, A0=0.00); ` LH (⟦L⟧utein` → ` LH (⟪L⟫utein` (A=0.82, A0=0.00); ` Biblical story⟦ of⟧ creation itself` → ` Biblical story⟪ of⟫ creation itself` (A=0.95, A0=0.00)
+### [TOP#3 · +] L14 h9 (kv4) `q44 → k40` | `B=+0.711` | work=0.02% | `q_rate=0.49`, `k_rate=0.48`
+- **q44** S: `46 · 166 · 70 · 66 · 69 · 171` | R: ` million ·  × · -hour · iversal ·  hundred · ahr`
+- **k40** S: `66 · -num · 70 · 69 · NR · １` | R: ` × · × · /- · · · + · /day`
+- **top q44:** ` decrease to ⟦20⟧ % of current` (10.83); ` height of ⟦35⟧-5/` (10.51); ` 1.⟦3⟧% of the` (10.41)
+- **top k40:** ` 35-⟪5⟫/8”` (8.67); `1 to ⟪1⟫.3 mill` (8.06); ` $47,⟪183⟫ to $218` (7.94)
+- **top events:** ` from $⟦47⟧,183` → ` from $⟪47⟫,183` (A=0.89, A0=0.00); ` of ⟦35⟧-5` → ` at ⟪45⟫”. Without` (A=0.37, A0=0.00); ` thirty ⟦50⟧-foot hook` → ` thirty ⟪50⟫-foot hook` (A=0.92, A0=0.00)
 
-### [TOP#4 · CROSS +] L14 h4 (kv2) `q93 → k77` | `B=+0.574` | work=0.01% | `q_rate=0.50`, `k_rate=0.45`
-- **q93** S: ` mainstream ·  lofty ·  flawless ·  longstanding ·  early ·  largely` | R: `ness · s · mente ·  enough · ITY · lick`
-- **k77** S: ` mild ·  deep ·  extreme ·  minimum · High ·  maximum` | R: `ness · most · mente · LY · (er · ened`
-- **top q93:** `Donald Sterling,⟦ Free⟧ Speech, and` (11.61); ` President Chavez is⟦ clear⟧ that the US` (10.45); ` and tourism;⟦ major⟧ economic crimes (` (10.41)
-- **top k77:** `” by a⟪ long⟫ shot.⏎⏎2` (7.34); ` breaks through the⟪ hard⟫ top veneer` (6.88); `. For the⟪ vast⟫ majority of chains` (6.63)
-- **top events:** ` Chavez is⟦ clear⟧ that the` → ` Chavez is⟪ clear⟫ that the` (A=0.91, A0=0.00); `, a⟦ long⟧-established relationship` → `, a⟪ long⟫-established relationship` (A=0.87, A0=0.00); ` and a⟦ long⟧-distance relationship` → ` and a⟪ long⟫-distance relationship` (A=0.92, A0=0.00)
+### [TOP#4 · +] L14 h4 (kv2) `q107 → k58` | `B=+0.570` | work=0.02% | `q_rate=0.49`, `k_rate=0.40`
+- **q107** S: `"""\r\n\r\n · ()))\n\n · ')\r\n\r\n · '''\r\n · """\n · """\n\n` | R: `wert · ixin ·  remainder · _more ·  clos · ...]`
+- **k58** S: `();\n\n · ');\n\n · ();\n\n\n ·  }\n\n · ());\n\n · ");\n\n\n` | R: `meld · ...] · boxed ·  unconditional ·  NOTICE · UEST`
+- **top q107:** `-16 ⟦23⟧:17⏎⏎⏎` (13.60); `comments (7⟦)⏎⏎⟧  • Hi` (13.41); `⏎⏎Cite⟦ This⟧ Article⏎⏎⏎Highlight` (13.37)
+- **top k58:** `-04-⟪16⟫ 23:` (8.21); ` Evaluation⏎⏎C⟪ite⟫ This Article⏎⏎⏎` (8.19); `no reactions⏎⏎⟪comments⟫ (7)⏎⏎` (8.18)
+- **top events:** `|im⟦prove⟧ this question` → `|im⟪prove⟫ this question` (A=0.57, A0=0.00); ` reactions⏎⏎⟦comments⟧ (7` → ` reactions⏎⏎⟪comments⟫ (7` (A=0.72, A0=0.00); `improve⟦ this⟧ answer⏎⏎` → `improve⟪ this⟫ question⏎⏎` (A=0.31, A0=0.00)
 
-### [TOP#5 · CROSS +] L14 h9 (kv4) `q75 → k48` | `B=+0.758` | work=0.01% | `q_rate=0.54`, `k_rate=0.58`
-- **q75** S: ` orchestra ·  fastball ·  CPU ·  cpu ·  LNG ·  announc` | R: ` televised ·  performances ·  classic ·  Classic ·  concerts ·  movies`
-- **k48** S: ` opera ·  guys ·  drama ·  cpu ·  psychedelic ·  audio` | R: ` executions ·  staged ·  temperatures ·  vs ·  scenarios ·  fireworks`
-- **top q75:** ` for next week⟦'s⟧ Ivan Hlink` (9.42); ` Pisco Sour⟦ and⟧ Whisky Sour` (9.06); ` Hobo Brazil⟦ (⟧Brazil edition only` (7.94)
-- **top k48:** ` a Hockey Canada⟪ team⟫? Believe it` (6.14); `Cocktails⟪ like⟫ the Pisco` (6.04); ` the scientists ran⟪ simulated⟫ scenarios to tease` (5.85)
-- **top events:** ` use eggs⟦ are⟧ flips,` → ` use eggs⟪ are⟫ flips,` (A=0.89, A0=0.00); ` next week⟦'s⟧ Ivan H` → ` next week⟪'s⟫ Ivan H` (A=0.64, A0=0.00); `ono (⟦Sub⟧culture edition` → `ono (⟪Sub⟫culture edition` (A=0.80, A0=0.00)
+### [TOP#5 · +] L14 h9 (kv4) `q5 → k108` | `B=+0.766` | work=0.01% | `q_rate=0.47`, `k_rate=0.45`
+- **q5** S: `'\r\n\r\n · })\r\n\r\n · ')\r\n\r\n · ())\r\n\r\n · """\r\n\r\n · ,...\n\n` | R: `thro · ¦[ ·  relationship · undry ·  ¦ · oder`
+- **k108** S: ` agree · \terror ·  aim ·  article ·  harm ·  edit` | R: `dives · otropic ·  <!-- · including ·  supplement ·  Your`
+- **top q5:** `3.041⟦085⟧.⏎APA Johnson` (9.87); `, 201⟦4⟧ 4:` (9.79); `6:12⟦ am⟧⏎⏎⏎Track Listing` (9.78)
+- **top k108:** `26/201⟪2⟫ -- Martell` (8.77); `1 Answer ⟪1⟫⏎⏎You should` (8.06); ` 23:⟪17⟫⏎⏎⏎  •` (7.92)
+- **top events:** `/201⟦2⟧ -- Mart` → `/201⟪2⟫ -- Mart` (A=0.87, A0=0.00); `prove this⟦ question⟧⏎⏎9` → `prove this⟪ question⟫⏎⏎9` (A=0.93, A0=0.00); `:12⟦ am⟧⏎⏎⏎Track` → `:12⟪ am⟫⏎⏎⏎Track` (A=0.87, A0=0.00)
 
-### [TOP#6 · CROSS +] L14 h9 (kv4) `q103 → k120` | `B=+0.605` | work=0.01% | `q_rate=0.53`, `k_rate=0.52`
-- **q103** S: ` renovations ·  sprawling ·  administrators ·  redevelopment ·  Queensland ·  pregnancies` | R: ` staging ·  stadiums ·  overall · ropolis ·  yearly ·  continent`
-- **k120** S: ` hospitals ·  hospital ·  Midwest ·  sprawling ·  spraw ·  flagship` | R: ` staging · oland ·  consolidated ·  hosting ·  confines ·  budgets`
-- **top q103:** ` underdeveloped⟦ infra⟧structures, which` (10.08); `ibility’ for⟦ the⟧ Caribbean, Central` (9.41); ` its on the⟦ same⟧ network you should` (8.91)
-- **top k120:** ` through [in⟪ those⟫ markets], especially` (6.19); ` its on the⟪ same⟫ network you should` (5.80); ` in the center⟪ of⟫ the hockey universe` (5.72)
-- **top events:** `developed⟦ infra⟧structures,` → `developed⟪ infra⟫structures,` (A=0.94, A0=0.00); ` affects patients⟦ in⟧ their ` → ` affects patients⟪ in⟫ their ` (A=0.90, A0=0.00); ` on the⟦ same⟧ network you` → ` on the⟪ same⟫ network you` (A=0.44, A0=0.00)
+### [TOP#6 · +] L14 h15 (kv7) `q3 → k34` | `B=+0.275` | work=0.01% | `q_rate=0.40`, `k_rate=0.43`
+- **q3** S: ` abound ·  impass · 》 ·  voyeur ·  refugee ·  angst` | R: `\n · \n\n · \n\n\n · \r\n · \n\n\n\n · "\n`
+- **k34** S: ` Maggie ·  Dairy ·  Ranch ·  Clemson ·  Milk ·  Bryan` | R: `\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0 · olon · \xa0\xa0\xa0\xa0\xa0\xa0\xa0 ·     · angen ·  Otherwise`
+- **top q3:** ` 19:⟦10⟧⏎⏎If your` (14.05); ` 44 ⟦23⟧⏎  •` (14.04); `atte Kuren⟦ai⟧⏎  ` (14.00)
+- **top k34:** `identical clones⟪.⏎⏎⟫Gupta` (6.76); ` use regular appliances⟪⏎⏎⟫Like I said` (6.55); ` duck's back⟪.)⏎⏎⟫This is mostly` (6.46)
+- **top events:** `44 ⟦23⟧⏎ ` → `uib.no⟪⏎⟫  •` (A=0.95, A0=0.03); `owered Tiny⟦ House⟧⏎⏎I` → ` discourage you⟪!⏎⏎⟫So You` (A=0.39, A0=0.00); ` ♥ Dog⟦ Lover⟧ ♥ Martin` → `:11⟪⏎⏎⟫    So` (A=0.28, A0=0.00)
 
-#### Top `b_sink` key targets (L14)
-- h7 (kv3) `k66` | `b_sink=+4.278` | `k_rate=0.38` | S: ` psychedelic · Titan ·  telemetry ·  titanium ·  bootstrap ·  Bootstrap` | R: `ron ·  sendData · sure · ston · atables · roys`
-- h5 (kv2) `k77` | `b_sink=+5.166` | `k_rate=0.45` | S: ` mild ·  deep ·  extreme ·  minimum · High ·  maximum` | R: `ness · most · mente · LY · (er · ened`
-- h3 (kv1) `k23` | `b_sink=+5.935` | `k_rate=0.58` | S: ` 🙂\n\n · ５ ·  ## ·  µ · ８ · ７` | R: ` the · ’ ·  plenty ·  any ·  a ·  these`
+#### Top `q_sink` key targets (L14)
+- h15 (kv7) `k34` | `q_sink=+3.474` | `k_rate=0.43` | S: ` Maggie ·  Dairy ·  Ranch ·  Clemson ·  Milk ·  Bryan` | R: `\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0 · olon · \xa0\xa0\xa0\xa0\xa0\xa0\xa0 ·     · angen ·  Otherwise`
+- h6 (kv3) `k69` | `q_sink=+4.701` | `k_rate=0.48` | S: `"""\r\n\r\n · """\n\n · """\n\n\n · ()))\n\n · """\n · ."""\n` | R: `â · Â ·  â · \x08 · –– · \x03`
+- h7 (kv3) `k69` | `q_sink=+4.189` | `k_rate=0.48` | S: `"""\r\n\r\n · """\n\n · """\n\n\n · ()))\n\n · """\n · ."""\n` | R: `â · Â ·  â · \x08 · –– · \x03`
 

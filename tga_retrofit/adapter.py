@@ -151,7 +151,13 @@ class TeacherAttention(nn.Module):
     layer inputs ``x``, extracted ``teacher_qk`` weights, and cached RoPE tables.
     """
 
-    def __init__(self, spec: AttnSpec, weights: dict[str, Tensor | None], compute_dtype: torch.dtype = torch.bfloat16):
+    def __init__(
+        self,
+        spec: AttnSpec,
+        weights: dict[str, Tensor | None],
+        vo_weights: dict[str, Tensor | None] | None = None,
+        compute_dtype: torch.dtype = torch.bfloat16,
+    ):
         super().__init__()
         self.spec = spec
         self.register_buffer("Wq", weights["Wq"].to(compute_dtype), persistent=False)
@@ -160,6 +166,73 @@ class TeacherAttention(nn.Module):
         self.register_buffer("bk", None if weights["bk"] is None else weights["bk"].to(compute_dtype), persistent=False)
         self.register_buffer("q_gain", None if weights["q_gain"] is None else weights["q_gain"].float(), persistent=False)
         self.register_buffer("k_gain", None if weights["k_gain"] is None else weights["k_gain"].float(), persistent=False)
+
+        if vo_weights is not None:
+            self.register_buffer("Wv", vo_weights["Wv"].to(compute_dtype), persistent=False)
+            self.register_buffer("bv", None if vo_weights["bv"] is None else vo_weights["bv"].to(compute_dtype), persistent=False)
+            self.register_buffer("v_gain", None if vo_weights.get("v_gain") is None else vo_weights["v_gain"].float(), persistent=False)
+            self.v_norm_eps = float(vo_weights.get("v_norm_eps", 1e-6))
+            self.v_norm_full_proj = bool(vo_weights.get("v_norm_full_proj", False))
+            self.register_buffer("W_gate", None if vo_weights["W_gate"] is None else vo_weights["W_gate"].to(compute_dtype), persistent=False)
+            self.register_buffer("b_gate", None if vo_weights["b_gate"] is None else vo_weights["b_gate"].to(compute_dtype), persistent=False)
+            self.register_buffer("Wo", vo_weights["Wo"].to(compute_dtype), persistent=False)
+            self.register_buffer("bo", None if vo_weights["bo"] is None else vo_weights["bo"].to(compute_dtype), persistent=False)
+        else:
+            self.register_buffer("Wv", None, persistent=False)
+            self.register_buffer("bv", None, persistent=False)
+            self.register_buffer("v_gain", None, persistent=False)
+            self.v_norm_eps = 1e-6
+            self.v_norm_full_proj = False
+            self.register_buffer("W_gate", None, persistent=False)
+            self.register_buffer("b_gate", None, persistent=False)
+            self.register_buffer("Wo", None, persistent=False)
+            self.register_buffer("bo", None, persistent=False)
+
+    @torch.no_grad()
+    def v_and_gate(self, x: Tensor) -> tuple[Tensor, Tensor | None]:
+        """Compute frozen ``v`` ``[B, KV, T, HD]`` (in compute dtype) and optional sigmoid gate ``[B, T, H*HD]`` (FP32)."""
+        assert self.Wv is not None, "TeacherAttention initialized without vo_weights"
+        sp = self.spec
+        B, T, _ = x.shape
+        xm = x.to(self.Wv.dtype)
+        v = F.linear(xm, self.Wv, self.bv).view(B, T, sp.kv_heads, sp.head_dim)
+        if self.v_gain is not None:
+            v = self._norm(v, self.v_gain, self.v_norm_eps, self.v_norm_full_proj).to(xm.dtype)
+        gate = None if self.W_gate is None else torch.sigmoid(F.linear(xm, self.W_gate, self.b_gate).float())
+        return v.transpose(1, 2).contiguous(), gate
+
+    def project_out(self, head_out: Tensor, gate: Tensor | None) -> Tensor:
+        """Apply optional frozen output gate and ``o_proj`` to ``head_out`` ``[B, T, H*HD]`` -> ``[B, T, d_model]`` (FP32)."""
+        assert self.Wo is not None, "TeacherAttention initialized without vo_weights"
+        h = head_out.float()
+        if gate is not None:
+            h = h * gate.float()
+        return F.linear(h, self.Wo.float(), None if self.bo is None else self.bo.float())
+
+    @torch.no_grad()
+    def gated_output(
+        self,
+        x: Tensor,
+        cos: Tensor | None,
+        sin: Tensor | None,
+        mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
+        """Compute frozen teacher gated attention output ``(y_T [B, T, D], v [B, KV, T, HD], gate)``."""
+        sp = self.spec
+        B, T, _ = x.shape
+        qt, kt = self.qk_rope(x, cos, sin)
+        v, gate = self.v_and_gate(x)
+        if sp.sliding_window is not None and T > sp.sliding_window:
+            m = mask if mask is not None else causal_mask(T, x.device, sliding_window=sp.sliding_window)
+            av = F.scaled_dot_product_attention(
+                qt.to(v.dtype), kt.to(v.dtype), v, attn_mask=m, scale=sp.scaling, enable_gqa=sp.gqa_groups > 1
+            )
+        else:
+            av = F.scaled_dot_product_attention(
+                qt.to(v.dtype), kt.to(v.dtype), v, is_causal=True, scale=sp.scaling, enable_gqa=sp.gqa_groups > 1
+            )
+        av_bthd = av.transpose(1, 2).reshape(B, T, sp.q_heads * sp.head_dim)
+        return self.project_out(av_bthd, gate), v, gate
 
     def _norm(self, t: Tensor, gain: Tensor | None, eps: float, full_proj: bool) -> Tensor:
         if gain is None:
@@ -325,6 +398,61 @@ class ModelAdapter:
         q_gain = _qk_norm_gain(getattr(mod, "q_norm", None), hq, hd)
         k_gain = _qk_norm_gain(getattr(mod, "k_norm", None), hkv, hd)
         return {"Wq": Wq, "Wk": Wk, "bq": bq, "bk": bk, "q_gain": q_gain, "k_gain": k_gain}
+
+    def extract_teacher_vo(self, layer: int) -> dict[str, Tensor | float | bool | None]:
+        """Extract CPU FP32 copies of the original layer's frozen ``Wv``, optional ``v_norm``, output gate, and ``Wo``."""
+        mod = self.modules[layer]
+        sp = self.specs[layer]
+        hq, hkv, hd = sp.q_heads, sp.kv_heads, sp.head_dim
+
+        if sp.fused_qkv:
+            w = mod.query_key_value.weight.detach().float().cpu().view(hq, 3, hd, -1)
+            Wv = w[:, 2].reshape(hkv * hd, -1).clone()
+            bv = (
+                None
+                if mod.query_key_value.bias is None
+                else mod.query_key_value.bias.detach().float().cpu().view(hq, 3, hd)[:, 2].reshape(hkv * hd).clone()
+            )
+            W_gate = b_gate = None
+        else:
+            vp = mod.k_proj if sp.k_eq_v else mod.v_proj
+            Wv = vp.weight.detach().float().cpu().clone()
+            bv = None if vp.bias is None else vp.bias.detach().float().cpu().clone()
+            if sp.gate_in_q:
+                wq_raw = mod.q_proj.weight.detach().float().cpu().view(hq, 2 * hd, -1)
+                W_gate = wq_raw[:, hd:].reshape(hq * hd, -1).clone()
+                b_gate = (
+                    None
+                    if mod.q_proj.bias is None
+                    else mod.q_proj.bias.detach().float().cpu().view(hq, 2 * hd)[:, hd:].reshape(hq * hd).clone()
+                )
+            elif sp.gated:
+                gp = gate_proj(mod)
+                W_gate = gp.weight.detach().float().cpu().clone()
+                b_gate = None if gp.bias is None else gp.bias.detach().float().cpu().clone()
+            else:
+                W_gate = b_gate = None
+
+        vn = getattr(mod, "v_norm", None)
+        v_gain = _qk_norm_gain(vn, hkv, hd)
+        vn_w = None if vn is None else norm_weight(vn)
+        v_norm_full_proj = bool(vn_w is not None and hkv > 1 and vn_w.numel() == hkv * hd)
+        v_norm_eps = norm_eps(vn) if vn is not None else 1e-6
+
+        op = _out_proj(mod)
+        Wo = op.weight.detach().float().cpu().clone()
+        bo = None if op.bias is None else op.bias.detach().float().cpu().clone()
+        return {
+            "Wv": Wv,
+            "bv": bv,
+            "v_gain": v_gain,
+            "v_norm_eps": v_norm_eps,
+            "v_norm_full_proj": v_norm_full_proj,
+            "W_gate": W_gate,
+            "b_gate": b_gate,
+            "Wo": Wo,
+            "bo": bo,
+        }
 
     def _v_and_gate(self, layer: int, x: Tensor) -> tuple[Tensor, Tensor | None]:
         """Compute original frozen ``v`` ``[B, KV, T, HD]`` (with ``v_norm`` if any) and optional ``gate`` ``[B, T, H*HD]``."""

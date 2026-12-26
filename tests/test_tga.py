@@ -2,8 +2,8 @@ import math
 
 import torch
 
-from tga_retrofit.adapter import AttnSpec, causal_mask
-from tga_retrofit.distill import tga_work_pr
+from tga_retrofit.adapter import AttnSpec, TeacherAttention, causal_mask
+from tga_retrofit.distill import _layer_step_gated_mse, tga_work_pr
 from tga_retrofit.ica import fit_ica_subspace
 from tga_retrofit.optim import build_optimizers
 from tga_retrofit.tga import Q_GAIN_MIN, TGALayer, absorb_qk_ica_weights
@@ -159,3 +159,57 @@ def test_btga_freeze_roundtrip_and_hyperball():
     assert (q1 - q2).abs().max().item() < 1e-6
     assert (k1 - k2).abs().max().item() < 1e-6
     assert (lp1 - lp2).abs().max().item() < 1e-6
+
+
+def test_gated_output_mse_step_converges_and_preserves_contracts():
+    torch.manual_seed(7)
+    sp = _tiny_spec()
+    D, H, KV, HD = sp.d_model, sp.q_heads, sp.kv_heads, sp.head_dim
+    qk_w = {
+        "Wq": torch.randn(H * HD, D) * 0.2,
+        "Wk": torch.randn(KV * HD, D) * 0.2,
+        "bq": None,
+        "bk": None,
+        "q_gain": torch.ones(H, HD),
+        "k_gain": torch.ones(KV, HD),
+    }
+    vo_w = {
+        "Wv": torch.randn(KV * HD, D) * 0.2,
+        "bv": None,
+        "v_gain": None,
+        "v_norm_eps": 1e-6,
+        "v_norm_full_proj": False,
+        "W_gate": torch.randn(H * HD, D) * 0.2,
+        "b_gate": None,
+        "Wo": torch.randn(D, H * HD) * 0.2,
+        "bo": None,
+    }
+    ta = TeacherAttention(sp, qk_w, vo_weights=vo_w, compute_dtype=torch.float32)
+    st = TGALayer(sp)
+    with torch.no_grad():
+        st.q_proj.normal_(0, 0.2)
+        st.k_proj.normal_(0, 0.2)
+        st.q_gain.fill_(1.5)
+        for bh in st.q_bilinear:
+            m = torch.eye(HD) + 0.05 * torch.randn(HD, HD)
+            bh.copy_(m * (math.sqrt(HD) / m.norm()))
+
+    opts = build_optimizers({sp.layer: st}, lr=0.05)
+    x = torch.randn(4, 24, D)
+    mask = causal_mask(24, x.device)
+    st.train()
+
+    losses = []
+    for _ in range(15):
+        for opt in opts:
+            opt.zero_grad(set_to_none=True)
+        loss = _layer_step_gated_mse(ta, st, x, None, None, mask, skip=4, use_compile=False)
+        loss.backward()
+        for opt in opts:
+            opt.step()
+        losses.append(loss.item())
+
+    assert losses[-1] < losses[0], f"Expected gated-output MSE to decrease: {losses[0]:.4f} -> {losses[-1]:.4f}"
+    assert (st.q_gain >= Q_GAIN_MIN).all()
+    for bh in st.q_bilinear:
+        assert abs(bh.detach().norm().item() - math.sqrt(HD)) < 1e-4

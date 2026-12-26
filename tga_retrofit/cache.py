@@ -7,6 +7,7 @@ Runs the frozen pretrained decoder stack **once** (skipping ``lm_head``) in larg
 - ``docs.pt``: token IDs ``[N_total, T]`` (int32);
 - ``rope.pt``: shared ``position_embeddings`` ``(cos, sin)`` per layer (only ``[1, T, rd]``);
 - ``teacher_qk.pt``: extracted FP32 teacher ``Wq``/``Wk`` weights, biases, and Q/K norm gains;
+- ``teacher_vo.pt``: extracted FP32 frozen ``Wv``/``v_norm``/output-gate/``Wo`` weights for gated-output MSE distillation;
 - ``x_L<layer>.bin``: raw memmapped ``[N_total, T, D]`` BF16 (or FP32 on CPU) residual inputs
   entering each target attention layer.
 
@@ -108,6 +109,31 @@ class TeacherCache:
         self.teacher_weights: dict[int, dict[str, Tensor | None]] = torch.load(
             self.dir / "teacher_qk.pt", weights_only=False
         )
+        vo_path = self.dir / "teacher_vo.pt"
+        self.teacher_vo: dict[int, dict[str, Tensor | float | bool | None]] | None = (
+            torch.load(vo_path, weights_only=False) if vo_path.exists() else None
+        )
+
+    def ensure_teacher_vo(self, adapter: ModelAdapter | None = None, log=print) -> dict[int, dict[str, Tensor | float | bool | None]]:
+        """Return cached frozen V/gate/O weights, extracting and saving ``teacher_vo.pt`` once if absent."""
+        if self.teacher_vo is not None:
+            return self.teacher_vo
+        vo_path = self.dir / "teacher_vo.pt"
+        if adapter is not None:
+            vo = {l: adapter.extract_teacher_vo(l) for l in self.att_layers}
+        else:
+            import gc
+            from transformers import AutoModelForCausalLM
+
+            log(f"  extracting frozen V/gate/O weights into {vo_path} ...")
+            lm = AutoModelForCausalLM.from_pretrained(self.model_id, dtype=torch.bfloat16).eval().requires_grad_(False)
+            ad = ModelAdapter(self.model_id, lm, layers=self.att_layers)
+            vo = {l: ad.extract_teacher_vo(l) for l in self.att_layers}
+            del ad, lm
+            gc.collect()
+        torch.save(vo, vo_path)
+        self.teacher_vo = vo
+        return vo
 
     @property
     def train_layer_bytes(self) -> int:
@@ -362,9 +388,11 @@ def build_cache(
         mm.flush()
 
     teacher_qk = {l: adapter.extract_teacher_qk(l) for l in adapter.att_layers}
+    teacher_vo = {l: adapter.extract_teacher_vo(l) for l in adapter.att_layers}
     torch.save(docs, out / "docs.pt")
     torch.save(rope_saved, out / "rope.pt")
     torch.save(teacher_qk, out / "teacher_qk.pt")
+    torch.save(teacher_vo, out / "teacher_vo.pt")
 
     meta = {
         "model_id": model_id,

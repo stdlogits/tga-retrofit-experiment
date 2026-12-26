@@ -4,11 +4,13 @@ Measured results for retrofitting **Bilinear Triply Gated Attention (bTGA, condi
 SiLU + per-head Hyperball bilinear routing `B_h` + static query bias `q_sink`, initialized from separate Q-ICA and K-ICA
 bases — into pretrained transformers.
 
-Section 16 documents the ratified canonical bTGA (`DB`) architecture and its escape/initialization ablations. Sections
-1–15 preserve the historical empirical progression that led here (post-norm baseline → DGA `s` → diagonal TGA `S` →
-blind legibility & channel census → pole-split experiments); obsolete code paths and non-canonical summary files from
-those earlier stages have been pruned from `main`, leaving only the canonical bTGA pipeline and canonical summaries in
-`data/summary/` (`ica_*.md`, `distill_*_btga_s*.md`, `cards_*_btga_s*.md`, `btga_*.md`).
+Section 16 documents the ratified canonical bTGA (`DB`) architecture and its escape/initialization ablations, and
+Section 17 documents the switch from attention KL to frozen-gate gated-output relative MSE plus the blind legibility
+test against unretrofitted Stage 1 QK-ICA. Sections 1–15 preserve the historical empirical progression that led here
+(post-norm baseline → DGA `s` → diagonal TGA `S` → blind legibility & channel census → pole-split experiments); obsolete
+code paths and non-canonical summary files from those earlier stages have been pruned from `main`, leaving only the
+canonical bTGA pipeline and canonical summaries in `data/summary/` (`ica_*.md`, `distill_*_btga_s*.md`,
+`cards_*_btga_s*.md`, `btga_*.md`).
 
 ---
 
@@ -1056,3 +1058,122 @@ drift, high `q_gain` tails, and forced 1-to-1 channel coupling, **canonical bTGA
 `analysis/channel_census/`), ablation knobs, and non-canonical summary files are pruned from `main`, with the canonical
 summaries kept as `data/summary/distill_{olmicro-810m-base_btga_s4000,qwen3.5-2b_btga_s2000}.md` and
 `data/summary/cards_{olmicro-810m-base_btga_s4000,qwen3.5-2b_btga_s2000}.md`.
+
+---
+
+## 17. Gated-output relative MSE & blind legibility vs. Stage 1 QK-ICA
+
+*Replacing §16's per-layer attention-distribution objective $\mathrm{KL}(A_T \parallel A_S)$ with **frozen-gate
+gated-output relative MSE**
+$\|o_{\text{proj}}(G_T \odot (A_S V)) - o_{\text{proj}}(G_T \odot (A_T V))\|_F^2 / \|y_T\|_F^2$
+(where $V$, output gate $G_T$, and $o_{\text{proj}}$ stay frozen at the teacher weights, computed through native fused
+FlashAttention SDPA with zero $[B, H, T, T]$ HBM allocations). Motivated by two observations: (a) attention KL spends
+capacity matching low-value or gated-out attention probabilities (notably the position-0 sink and low-$\|G_T\|$ tokens)
+equally with high-impact routing, and (b) output-space MSE weights every attention discrepancy by what actually reaches
+the residual stream.*
+
+### 17.1 Position-0 value probe & output-gate unfreezing ablation (Olmicro-810M)
+
+Before choosing whether to keep the output gate $G_T$ frozen or unfreeze it to absorb the position-0 sink, we probed
+whether $v(0)$ is actually null in the pretrained teacher by zeroing $V$ at token position 0 across all attention layers
+on 64 held-out documents:
+
+- **Olmicro-810M:** zeroing $v(0)$ costs **`0.1200` e2e KL (`+0.1215` Δloss)** — larger than untrained bTGA init.
+- **Qwen3.5-2B:** zeroing $v(0)$ costs **`0.0190` e2e KL (`+0.0186` Δloss)** — larger than the entire retrofitted gap.
+
+Position-0 values carry real residual bias, so an output gate cannot simply replace the position-0 attention sink. We
+then compared frozen $G_T$, a rank-1 gate correction, full unfrozen $G_T$, and rank-1 gate without `q_sink` on
+Olmicro-810M (`4k × B = 16`, `ref = 2k`, `lr = 0.03`, separate Q+K ICA init):
+
+| run | objective / gate | layer KL | e2e KL (Δloss) | `q` rate / kurt / PR | `k` rate / kurt / PR | lobe-cut KL (Q / K / both) | `mean_u_surv` | `sink_E` |
+|---|---|---:|---:|---|---|---|---:|---:|
+| *§16.1 QK-ICA KL* | `KL(A_T ∥ A_S)`, frozen `G_T` | .0676 | .0056 (+.0056) | .52 / 3.02 / 18.1 | .49 / 3.87 / 17.4 | .119 / .118 / .198 | 0.550 | 34.6% |
+| **frozen `G_T`** | **gated-output MSE, frozen `G_T`** | .1406 | **.0051 (+.0038)** | **.49 / 3.97 / 17.9** | **.48 / 4.64 / 16.8** | .209 / .222 / .290 | 0.523 | 32.7% |
+| rank-1 `G` | gated-output MSE, rank-1 `G` | .1452 | .0052 (+.0041) | .49 / 4.06 / 17.8 | .48 / 4.70 / 16.8 | .212 / .219 / .281 | 0.516 | 31.8% |
+| full `G` | gated-output MSE, unfrozen `G` | .1492 | .0050 (+.0050) | .49 / 4.06 / 17.9 | .48 / 4.70 / 16.8 | .211 / .219 / .278 | 0.515 | 32.3% |
+| rank-1 `G`, no `q_sink` | gated-output MSE, `--no-q-sink` | .1522 | .0053 (+.0044) | .50 / 3.68 / 17.0 | .48 / 4.64 / 17.0 | **.854** / .213 / .615 | **1.797** | 0.0% |
+
+1. **Frozen-gate gated-output MSE captures the full win.** Unfreezing the gate (rank-1 or full) does not meaningfully
+   improve e2e fidelity (`.0050–.0052`, worse Δloss than frozen `G_T`), leaves `sink_E` unchanged (`31.8–32.7%`), and
+   adds non-QK parameter drift.
+2. **Dropping `q_sink` still triggers §16.3's Q negative-lobe escape even with a rank-1 gate:** `mean_u_surv` jumps
+   3.4× (`0.523 → 1.797`) and Q lobe-cut KL spikes to `.854` (`1.293` in L9), confirming `q_sink` remains load-bearing.
+3. **Why higher layer KL coincides with lower e2e KL and sharper neurons:** gated-output MSE stops overfitting low-value
+   or gated-out attention probabilities (layer KL rises `.0676 → .1406`), reallocating capacity to high-value routing —
+   which cuts e2e Δloss by 32–36% (`+0.0056 → +0.0036–0.0038`), lifts Q/K kurtosis by `+31% / +20%`
+   (`3.02 / 3.87 → 3.97 / 4.61`), and removes L9's sink-edge domination from top-work cards.
+
+### 17.2 Ratified canonical gated-output MSE results
+
+Frozen-gate gated-output relative MSE is now the sole canonical distillation objective in `tga_retrofit` (replacing the
+custom Triton Flash-KL kernel with native fused SDPA). Summaries live in
+`data/summary/distill_{olmicro-810m-base_btga_s4000,qwen3.5-2b_btga_s2000}.md` and
+`data/summary/btga_{olmicro-810m-base,qwen3.5-2b}.md`:
+
+| model | run (objective) | rel MSE | layer KL | e2e KL (Δloss) | `q` rate / kurt / PR | `k` rate / kurt / PR | lobe-cut Q / K | twins | `B_h` row/col PR | `sink_E` |
+|---|---|---:|---:|---:|---|---|---|---:|---|---:|
+| **Olmicro-810M** | §16.1 QK-ICA (`KL`) | — | .0676 | .0056 (+.0056) | .52 / 3.02 / 18.1 | .49 / 3.87 / 17.4 | .119 / .118 | 0/24 | 25.7 / 26.9 | 34.6% |
+| **Olmicro-810M** | **`btga_s4000` (gated MSE)** | **.00432** | .1405 | **.0051 (+.0036)** | **.49 / 3.97 / 17.9** | **.48 / 4.61 / 16.8** | .209 / .223 | **0/24** | 29.3 / 29.9 | 32.7% |
+| **Qwen3.5-2B** | §16.2 QK-ICA (`KL`) | — | .0707 | **.0109 (+.0092)** | .52 / 3.53 / 29.1 | .48 / 4.37 / 30.1 | .127 / .114 | 0/12 | 56.4 / 58.6 | 31.3% |
+| **Qwen3.5-2B** | **`btga_s2000` (gated MSE)** | **.03831** | .1662 | .0148 (+.0097) | **.49 / 4.48 / 27.5** | **.48 / 5.02 / 29.9** | .215 / .229 | **0/12** | 61.9 / 63.8 | 34.9% |
+
+On Olmicro-810M (native NoPE, 4k steps), gated-output MSE beats attention KL on both e2e KL (`.0051` vs. `.0056`) and
+Δloss (`+0.0036` vs. `+0.0056`, −36%) while lifting Q/K kurtosis cleanly (`3.97 / 4.61`). On Qwen3.5-2B (partial RoPE →
+NoPE, 2k steps), gated-output MSE matches Δloss (`+0.0097` vs. `+0.0092`) with slightly higher e2e KL (`.0148` vs.
+`.0109`) and similarly sharp kurtosis gains (`q_kurt 3.53 → 4.48`, `k_kurt 4.37 → 5.02`).
+
+### 17.3 Blind legibility: gated-output bTGA vs. unretrofitted Stage 1 QK-ICA
+
+To test whether canonical gated-output bTGA closes §9's blind legibility gap against unretrofitted Stage 1 ICA, we built
+132 leak-free blinded unit cards (60 on Olmicro-810M: 10 bTGA + 10 QK-ICA per layer across L4/L9/L14, balanced KEY and
+QUERY; 72 on Qwen3.5-2B: 6 bTGA + 6 QK-ICA per layer across L3/L7/L11/L15/L19/L23, balanced KEY and QUERY) on 128 unseen
+DCLM documents (`line >= 15000`). Cards omit all condition labels, raw activation magnitudes, firing rates, and
+position-0 attention events, showing only a random 6-char ID, layer, side (`KEY`/`QUERY`), S-lens and R-lens reads,
+top-6 peak contexts, 3 distribution-matched 95th-percentile firings, and top-4 non-position-0 attention events. All 132
+cards were rated blind on a 1–5 legibility rubric by two Gemini raters (`gemini-4-neon` and `gemini-4-flash`; pooled
+inter-rater Spearman $\rho = 0.887$: `0.859` on Olmicro-810M, `0.896` on Qwen3.5-2B):
+
+| scope | n (bTGA + ICA) | bTGA mean (clean, both ≥4) | QK-ICA mean (clean, both ≥4) | AUC (bTGA > ICA) `[95% CI]` | Neon / Flash AUC |
+|---|---:|---:|---:|---:|---:|
+| **Olmicro-810M** | 30 + 30 | **2.58 (20.0%)** | 2.33 (20.0%) | **0.576** `[.427, .721]` | 0.549 / 0.593 |
+| └ KEY | 15 + 15 | 2.30 (13.3%) | **2.43 (20.0%)** | 0.469 `[.267, .687]` | 0.416 / 0.544 |
+| └ QUERY | 15 + 15 | **2.87 (26.7%)** | 2.23 (20.0%) | **0.676** `[.467, .860]` | 0.676 / 0.638 |
+| **Qwen3.5-2B** | 36 + 36 | 2.33 (11.1%) | **2.74 (25.0%)** | **0.394** `[.271, .525]` | 0.383 / 0.439 |
+| └ KEY | 18 + 18 | 2.75 (16.7%) | **2.97 (27.8%)** | 0.437 `[.258, .623]` | 0.415 / 0.480 |
+| └ QUERY | 18 + 18 | 1.92 (5.6%) | **2.50 (22.2%)** | **0.340** `[.173, .529]` | 0.327 / 0.404 |
+| **Pooled (both models)** | 66 + 66 | 2.45 (15.2%) | **2.55 (22.7%)** | **0.473** `[.377, .568]` | 0.456 / 0.507 |
+| └ KEY | 33 + 33 | 2.55 (15.2%) | **2.73 (24.2%)** | 0.454 `[.321, .594]` | 0.423 / 0.505 |
+| └ QUERY | 33 + 33 | 2.35 (15.2%) | **2.38 (21.2%)** | 0.498 `[.360, .635]` | 0.489 / 0.512 |
+
+Per-layer pooled ratings (`bTGA / QK-ICA`, `AUC bTGA > ICA`):
+- **Olmicro-810M:** L4 `2.35 / 3.20` (`0.330`), **L9 `3.05 / 2.05` (`0.770` `[.530, .955]`, clean `30%` vs. `0%`)**,
+  **L14 `2.35 / 1.75` (`0.780` `[.550, .965]`)**.
+- **Qwen3.5-2B:** L3 `2.92 / 4.17` (`0.222`, clean `33%` vs. `83%`), L7 `2.58 / 2.00` (`0.653`), L11 `1.50 / 2.17`
+  (`0.319`), L15 `2.17 / 3.08` (`0.236`), L19 `2.42 / 2.33` (`0.500`), L23 `2.42 / 2.67` (`0.458`).
+
+#### Key takeaways
+
+1. **Native-NoPE vs. RoPE-stripped models split sharply — and the gap tracks query weight drift.**
+   - On **native-NoPE Olmicro-810M**, gated-output bTGA reverses §9's diagonal `S` loss (`0.46 → 0.576`), edging out raw
+     Stage 1 QK-ICA overall and winning decisively on **QUERY units (`2.87` vs. `2.23`, `AUC 0.676`)** and on the
+     deeper layers **L9 (`0.770`)** and **L14 (`0.780`)**, while raw QK-ICA keeps early orthographic L4 (`0.330`).
+     Both sides stay moderately anchored to their Stage 1 ICA start (`cos_init` median `0.436` KEY, `0.444` QUERY), and
+     blind scores correlate positively with staying near the ICA start ($\rho = +0.50$ KEY, $+0.46$ QUERY).
+   - On **partial-RoPE Qwen3.5-2B** (64/256 RoPE dims stripped to NoPE, 2k steps), bTGA still trails raw QK-ICA
+     (`AUC 0.394`, clean `11.1%` vs. `25.0%`), driven primarily by a collapse on **QUERY units (`1.92` vs. `2.50`,
+     `AUC 0.340`, 1/18 clean)** and **L3 (`2.92` vs. `4.17`, `AUC 0.222`)**. Measuring weight drift against the Stage 1
+     Q-ICA/K-ICA start exposes the mechanism directly: Qwen3.5-2B's keys hold `cos_init = 0.414` (and nearly tie raw
+     QK-ICA at `2.75` vs. `2.97`, `AUC 0.437`), whereas its queries drift far off-basis (`cos_init = 0.250`, p10–p90
+     `0.16–0.30`) as `W_q` absorbs the stripped 64-dim RoPE positional structure under `G = 4` GQA. By eye, low-scoring
+     Qwen3.5-2B bTGA query cards show scattered mixed-domain peaks despite high post-SiLU kurtosis (`4.48`), whereas
+     raw QK-ICA retains crisp query units (`L3 h4 c152` initial `P-`, `L3 h1 c74` parliament/governor/senate, `L11 h5
+     c202` agencies/police, `L15 h7 c12` negation `not/'t`). Meanwhile, within Qwen3.5-2B's raw QK-ICA itself, RoPE-dim
+     energy correlates strongly *negatively* with blind legibility ($\rho = -0.68$ KEY, $-0.39$ QUERY): the clean raw
+     QK-ICA units live in the 192 free NoPE dims.
+2. **Pooled across both models (`132` cards), canonical gated-output bTGA ties raw QK-ICA on queries (`0.498`) and sits
+   just below it overall (`0.473` `[.377, .568]`)** — up slightly from §9's diagonal `S` (`0.45`), with a clear win on
+   native-NoPE attention (`0.576`) and a clear remaining cost when stripping RoPE (`0.394`).
+
+   Limits: two raters from one model family (`gemini-4-neon`, `gemini-4-flash`; no cross-lineage raters), 132 total
+   cards across two hybrid models (no dense full-RoPE model), Qwen3.5-2B trained for 2k steps rather than 4k, and raw
+   QK-ICA rated on its positive-skew pole only (whereas bTGA is genuinely one-sided).

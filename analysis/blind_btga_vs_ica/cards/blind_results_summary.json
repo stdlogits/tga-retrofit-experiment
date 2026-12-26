@@ -1,0 +1,401 @@
+{
+  "olmicro-810m-base": {
+    "stem": "olmicro-810m-base",
+    "raters": [
+      "flash",
+      "neon"
+    ],
+    "spearman": {
+      "flash_vs_neon": 0.8591630392617602
+    },
+    "overall": {
+      "n_btga": 30,
+      "n_ica": 30,
+      "btga_mean": 2.5833333333333335,
+      "ica_mean": 2.3333333333333335,
+      "btga_clean": 0.2,
+      "ica_clean": 0.2,
+      "auc_btga_gt_ica": 0.5755555555555556,
+      "auc_ci95": [
+        0.42109722222222223,
+        0.7244583333333332
+      ],
+      "per_rater": {
+        "flash": {
+          "btga_mean": 2.4,
+          "ica_mean": 2.066666666666667,
+          "auc_btga_gt_ica": 0.5927777777777777
+        },
+        "neon": {
+          "btga_mean": 2.7666666666666666,
+          "ica_mean": 2.6,
+          "auc_btga_gt_ica": 0.5488888888888889
+        }
+      }
+    },
+    "KEY": {
+      "n_btga": 15,
+      "n_ica": 15,
+      "btga_mean": 2.3,
+      "ica_mean": 2.433333333333333,
+      "btga_clean": 0.13333333333333333,
+      "ica_clean": 0.2,
+      "auc_btga_gt_ica": 0.4688888888888889,
+      "auc_ci95": [
+        0.2710555555555556,
+        0.7000555555555552
+      ],
+      "per_rater": {
+        "flash": {
+          "btga_mean": 2.2,
+          "ica_mean": 2.066666666666667,
+          "auc_btga_gt_ica": 0.5444444444444444
+        },
+        "neon": {
+          "btga_mean": 2.4,
+          "ica_mean": 2.8,
+          "auc_btga_gt_ica": 0.41555555555555557
+        }
+      }
+    },
+    "QUERY": {
+      "n_btga": 15,
+      "n_ica": 15,
+      "btga_mean": 2.8666666666666667,
+      "ica_mean": 2.2333333333333334,
+      "btga_clean": 0.26666666666666666,
+      "ica_clean": 0.2,
+      "auc_btga_gt_ica": 0.6755555555555556,
+      "auc_ci95": [
+        0.46661111111111114,
+        0.8556111111111108
+      ],
+      "per_rater": {
+        "flash": {
+          "btga_mean": 2.6,
+          "ica_mean": 2.066666666666667,
+          "auc_btga_gt_ica": 0.6377777777777778
+        },
+        "neon": {
+          "btga_mean": 3.1333333333333333,
+          "ica_mean": 2.4,
+          "auc_btga_gt_ica": 0.6755555555555556
+        }
+      }
+    },
+    "by_layer": {
+      "4": {
+        "n_btga": 10,
+        "n_ica": 10,
+        "btga_mean": 2.35,
+        "ica_mean": 3.2,
+        "btga_clean": 0.3,
+        "ica_clean": 0.5,
+        "auc_btga_gt_ica": 0.33,
+        "auc_ci95": [
+          0.11487500000000002,
+          0.57
+        ],
+        "per_rater": {
+          "flash": {
+            "btga_mean": 2.2,
+            "ica_mean": 3.0,
+            "auc_btga_gt_ica": 0.34
+          },
+          "neon": {
+            "btga_mean": 2.5,
+            "ica_mean": 3.4,
+            "auc_btga_gt_ica": 0.345
+          }
+        }
+      },
+      "9": {
+        "n_btga": 10,
+        "n_ica": 10,
+        "btga_mean": 3.05,
+        "ica_mean": 2.05,
+        "btga_clean": 0.3,
+        "ica_clean": 0.0,
+        "auc_btga_gt_ica": 0.77,
+        "auc_ci95": [
+          0.52,
+          0.955
+        ],
+        "per_rater": {
+          "flash": {
+            "btga_mean": 3.0,
+            "ica_mean": 1.8,
+            "auc_btga_gt_ica": 0.785
+          },
+          "neon": {
+            "btga_mean": 3.1,
+            "ica_mean": 2.3,
+            "auc_btga_gt_ica": 0.715
+          }
+        }
+      },
+      "14": {
+        "n_btga": 10,
+        "n_ica": 10,
+        "btga_mean": 2.35,
+        "ica_mean": 1.75,
+        "btga_clean": 0.0,
+        "ica_clean": 0.1,
+        "auc_btga_gt_ica": 0.78,
+        "auc_ci95": [
+          0.544875,
+          0.965
+        ],
+        "per_rater": {
+          "flash": {
+            "btga_mean": 2.0,
+            "ica_mean": 1.4,
+            "auc_btga_gt_ica": 0.73
+          },
+          "neon": {
+            "btga_mean": 2.7,
+            "ica_mean": 2.1,
+            "auc_btga_gt_ica": 0.72
+          }
+        }
+      }
+    }
+  },
+  "qwen3.5-2b": {
+    "stem": "qwen3.5-2b",
+    "raters": [
+      "flash",
+      "neon"
+    ],
+    "spearman": {
+      "flash_vs_neon": 0.895522883923031
+    },
+    "overall": {
+      "n_btga": 36,
+      "n_ica": 36,
+      "btga_mean": 2.3333333333333335,
+      "ica_mean": 2.736111111111111,
+      "btga_clean": 0.1111111111111111,
+      "ica_clean": 0.25,
+      "auc_btga_gt_ica": 0.3939043209876543,
+      "auc_ci95": [
+        0.2692708333333333,
+        0.5196759259259259
+      ],
+      "per_rater": {
+        "flash": {
+          "btga_mean": 2.1666666666666665,
+          "ica_mean": 2.4444444444444446,
+          "auc_btga_gt_ica": 0.439429012345679
+        },
+        "neon": {
+          "btga_mean": 2.5,
+          "ica_mean": 3.0277777777777777,
+          "auc_btga_gt_ica": 0.38310185185185186
+        }
+      }
+    },
+    "KEY": {
+      "n_btga": 18,
+      "n_ica": 18,
+      "btga_mean": 2.75,
+      "ica_mean": 2.9722222222222223,
+      "btga_clean": 0.16666666666666666,
+      "ica_clean": 0.2777777777777778,
+      "auc_btga_gt_ica": 0.4367283950617284,
+      "auc_ci95": [
+        0.2545910493827161,
+        0.6234567901234568
+      ],
+      "per_rater": {
+        "flash": {
+          "btga_mean": 2.5555555555555554,
+          "ica_mean": 2.6666666666666665,
+          "auc_btga_gt_ica": 0.4799382716049383
+        },
+        "neon": {
+          "btga_mean": 2.9444444444444446,
+          "ica_mean": 3.2777777777777777,
+          "auc_btga_gt_ica": 0.41512345679012347
+        }
+      }
+    },
+    "QUERY": {
+      "n_btga": 18,
+      "n_ica": 18,
+      "btga_mean": 1.9166666666666667,
+      "ica_mean": 2.5,
+      "btga_clean": 0.05555555555555555,
+      "ica_clean": 0.2222222222222222,
+      "auc_btga_gt_ica": 0.3395061728395062,
+      "auc_ci95": [
+        0.17743055555555556,
+        0.5339506172839507
+      ],
+      "per_rater": {
+        "flash": {
+          "btga_mean": 1.7777777777777777,
+          "ica_mean": 2.2222222222222223,
+          "auc_btga_gt_ica": 0.404320987654321
+        },
+        "neon": {
+          "btga_mean": 2.0555555555555554,
+          "ica_mean": 2.7777777777777777,
+          "auc_btga_gt_ica": 0.3271604938271605
+        }
+      }
+    },
+    "by_layer": {
+      "3": {
+        "n_btga": 6,
+        "n_ica": 6,
+        "btga_mean": 2.9166666666666665,
+        "ica_mean": 4.166666666666667,
+        "btga_clean": 0.3333333333333333,
+        "ica_clean": 0.8333333333333334,
+        "auc_btga_gt_ica": 0.2222222222222222,
+        "auc_ci95": [
+          0.0,
+          0.5420138888888869
+        ],
+        "per_rater": {
+          "flash": {
+            "btga_mean": 2.8333333333333335,
+            "ica_mean": 4.0,
+            "auc_btga_gt_ica": 0.2638888888888889
+          },
+          "neon": {
+            "btga_mean": 3.0,
+            "ica_mean": 4.333333333333333,
+            "auc_btga_gt_ica": 0.19444444444444445
+          }
+        }
+      },
+      "7": {
+        "n_btga": 6,
+        "n_ica": 6,
+        "btga_mean": 2.5833333333333335,
+        "ica_mean": 2.0,
+        "btga_clean": 0.0,
+        "ica_clean": 0.16666666666666666,
+        "auc_btga_gt_ica": 0.6527777777777778,
+        "auc_ci95": [
+          0.3190972222222222,
+          0.9722222222222222
+        ],
+        "per_rater": {
+          "flash": {
+            "btga_mean": 2.1666666666666665,
+            "ica_mean": 1.6666666666666667,
+            "auc_btga_gt_ica": 0.6527777777777778
+          },
+          "neon": {
+            "btga_mean": 3.0,
+            "ica_mean": 2.3333333333333335,
+            "auc_btga_gt_ica": 0.6527777777777778
+          }
+        }
+      },
+      "11": {
+        "n_btga": 6,
+        "n_ica": 6,
+        "btga_mean": 1.5,
+        "ica_mean": 2.1666666666666665,
+        "btga_clean": 0.0,
+        "ica_clean": 0.16666666666666666,
+        "auc_btga_gt_ica": 0.3194444444444444,
+        "auc_ci95": [
+          0.08333333333333333,
+          0.625
+        ],
+        "per_rater": {
+          "flash": {
+            "btga_mean": 1.3333333333333333,
+            "ica_mean": 2.0,
+            "auc_btga_gt_ica": 0.3333333333333333
+          },
+          "neon": {
+            "btga_mean": 1.6666666666666667,
+            "ica_mean": 2.3333333333333335,
+            "auc_btga_gt_ica": 0.3333333333333333
+          }
+        }
+      },
+      "15": {
+        "n_btga": 6,
+        "n_ica": 6,
+        "btga_mean": 2.1666666666666665,
+        "ica_mean": 3.0833333333333335,
+        "btga_clean": 0.0,
+        "ica_clean": 0.16666666666666666,
+        "auc_btga_gt_ica": 0.2361111111111111,
+        "auc_ci95": [
+          0.027777777777777776,
+          0.5416666666666666
+        ],
+        "per_rater": {
+          "flash": {
+            "btga_mean": 2.0,
+            "ica_mean": 2.6666666666666665,
+            "auc_btga_gt_ica": 0.3333333333333333
+          },
+          "neon": {
+            "btga_mean": 2.3333333333333335,
+            "ica_mean": 3.5,
+            "auc_btga_gt_ica": 0.20833333333333334
+          }
+        }
+      },
+      "19": {
+        "n_btga": 6,
+        "n_ica": 6,
+        "btga_mean": 2.4166666666666665,
+        "ica_mean": 2.3333333333333335,
+        "btga_clean": 0.16666666666666666,
+        "ica_clean": 0.0,
+        "auc_btga_gt_ica": 0.5,
+        "auc_ci95": [
+          0.16666666666666666,
+          0.8336805555555536
+        ],
+        "per_rater": {
+          "flash": {
+            "btga_mean": 2.3333333333333335,
+            "ica_mean": 2.0,
+            "auc_btga_gt_ica": 0.5833333333333334
+          },
+          "neon": {
+            "btga_mean": 2.5,
+            "ica_mean": 2.6666666666666665,
+            "auc_btga_gt_ica": 0.4444444444444444
+          }
+        }
+      },
+      "23": {
+        "n_btga": 6,
+        "n_ica": 6,
+        "btga_mean": 2.4166666666666665,
+        "ica_mean": 2.6666666666666665,
+        "btga_clean": 0.16666666666666666,
+        "ica_clean": 0.16666666666666666,
+        "auc_btga_gt_ica": 0.4583333333333333,
+        "auc_ci95": [
+          0.1388888888888889,
+          0.8055555555555556
+        ],
+        "per_rater": {
+          "flash": {
+            "btga_mean": 2.3333333333333335,
+            "ica_mean": 2.3333333333333335,
+            "auc_btga_gt_ica": 0.5277777777777778
+          },
+          "neon": {
+            "btga_mean": 2.5,
+            "ica_mean": 3.0,
+            "auc_btga_gt_ica": 0.3888888888888889
+          }
+        }
+      }
+    }
+  }
+}

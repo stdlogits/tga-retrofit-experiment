@@ -1,0 +1,650 @@
+[
+  {
+    "card_id": "847b05",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 217
+  },
+  {
+    "card_id": "0e3330",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 121
+  },
+  {
+    "card_id": "77424e",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 91
+  },
+  {
+    "card_id": "164d9f",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 1
+  },
+  {
+    "card_id": "34c1e0",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 246
+  },
+  {
+    "card_id": "b47688",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 197
+  },
+  {
+    "card_id": "a14542",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 6,
+    "channel": 5
+  },
+  {
+    "card_id": "a62666",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 7,
+    "channel": 12
+  },
+  {
+    "card_id": "74291b",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 5,
+    "channel": 180
+  },
+  {
+    "card_id": "344125",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 226
+  },
+  {
+    "card_id": "10a6cc",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 197
+  },
+  {
+    "card_id": "4e4889",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 40
+  },
+  {
+    "card_id": "d144d9",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 71
+  },
+  {
+    "card_id": "628c2c",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 42
+  },
+  {
+    "card_id": "c0a2af",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 245
+  },
+  {
+    "card_id": "79bf8a",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 6,
+    "channel": 186
+  },
+  {
+    "card_id": "403f90",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 6,
+    "channel": 193
+  },
+  {
+    "card_id": "1d464f",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 170
+  },
+  {
+    "card_id": "34ae3f",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 3,
+    "channel": 146
+  },
+  {
+    "card_id": "b1ba41",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 152
+  },
+  {
+    "card_id": "aabddd",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 92
+  },
+  {
+    "card_id": "03f045",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 2
+  },
+  {
+    "card_id": "69657b",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 25
+  },
+  {
+    "card_id": "8c3c13",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 6,
+    "channel": 132
+  },
+  {
+    "card_id": "353c01",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 6,
+    "channel": 234
+  },
+  {
+    "card_id": "f39b30",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 119
+  },
+  {
+    "card_id": "7a3215",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 43
+  },
+  {
+    "card_id": "375590",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 204
+  },
+  {
+    "card_id": "bc18b3",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 7,
+    "channel": 218
+  },
+  {
+    "card_id": "e4c94e",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 240
+  },
+  {
+    "card_id": "a6bf20",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 11
+  },
+  {
+    "card_id": "df5be3",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 12
+  },
+  {
+    "card_id": "1395ae",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 204
+  },
+  {
+    "card_id": "0538b5",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 7,
+    "channel": 81
+  },
+  {
+    "card_id": "b52a67",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 195
+  },
+  {
+    "card_id": "73034b",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 204
+  },
+  {
+    "card_id": "c1af28",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 100
+  },
+  {
+    "card_id": "4cdc0a",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 7,
+    "channel": 56
+  },
+  {
+    "card_id": "405643",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 245
+  },
+  {
+    "card_id": "fa1203",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 2,
+    "channel": 126
+  },
+  {
+    "card_id": "ff362d",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 132
+  },
+  {
+    "card_id": "ef7e29",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 127
+  },
+  {
+    "card_id": "da19be",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 246
+  },
+  {
+    "card_id": "81dd11",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 4,
+    "channel": 35
+  },
+  {
+    "card_id": "08a08b",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 179
+  },
+  {
+    "card_id": "2eb822",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 47
+  },
+  {
+    "card_id": "afd834",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 5,
+    "channel": 7
+  },
+  {
+    "card_id": "bba638",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 6,
+    "channel": 222
+  },
+  {
+    "card_id": "e50076",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 56
+  },
+  {
+    "card_id": "99c9ee",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 79
+  },
+  {
+    "card_id": "65323f",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 5,
+    "channel": 202
+  },
+  {
+    "card_id": "c518c5",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 200
+  },
+  {
+    "card_id": "f20c14",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 2,
+    "channel": 65
+  },
+  {
+    "card_id": "473509",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 116
+  },
+  {
+    "card_id": "bbcf90",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 115
+  },
+  {
+    "card_id": "e605e5",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 74
+  },
+  {
+    "card_id": "3d1bad",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 105
+  },
+  {
+    "card_id": "1e4391",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 3,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 121
+  },
+  {
+    "card_id": "6bf017",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 3,
+    "channel": 93
+  },
+  {
+    "card_id": "8ea46e",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 6,
+    "channel": 184
+  },
+  {
+    "card_id": "a6199a",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 150
+  },
+  {
+    "card_id": "0e26c7",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 100
+  },
+  {
+    "card_id": "857f65",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 4,
+    "channel": 154
+  },
+  {
+    "card_id": "ef931a",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 0,
+    "channel": 72
+  },
+  {
+    "card_id": "a44586",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 229
+  },
+  {
+    "card_id": "80d6c8",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 1,
+    "channel": 164
+  },
+  {
+    "card_id": "ad4919",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 15,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 7,
+    "channel": 96
+  },
+  {
+    "card_id": "d66ecb",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 6,
+    "channel": 94
+  },
+  {
+    "card_id": "06ba0d",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 11,
+    "side": "KEY",
+    "condition": "qk_ica",
+    "head": 1,
+    "channel": 109
+  },
+  {
+    "card_id": "6cb1c2",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 23,
+    "side": "KEY",
+    "condition": "btga",
+    "head": 0,
+    "channel": 25
+  },
+  {
+    "card_id": "a3797c",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 19,
+    "side": "QUERY",
+    "condition": "qk_ica",
+    "head": 4,
+    "channel": 52
+  },
+  {
+    "card_id": "1e9694",
+    "model_id": "Qwen/Qwen3.5-2B",
+    "layer": 7,
+    "side": "QUERY",
+    "condition": "btga",
+    "head": 7,
+    "channel": 216
+  }
+]
