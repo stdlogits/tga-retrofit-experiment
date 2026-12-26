@@ -52,6 +52,14 @@ per-layer teacher-forced; full experimental progression and ablations in [docs/f
 | **Olmicro-810M-base** *(3 attn layers)* | 4k (32.8M) | .120 (+.114) | **.0051 (+.0036)** | **.0043** | **96%** | **.49 / .48** | **3.97 / 4.61** | **18 / 17** | **0/24** | [cards](data/summary/cards_olmicro-810m-base_btga_s4000.md) |
 | **Qwen3.5-2B** *(6 attn layers)* | 2k (16.4M) | .256 (+.235) | **.0148 (+.0097)** | **.0383** | **94%** | **.49 / .48** | **4.48 / 5.02** | **28 / 30** | **0/12** | [cards](data/summary/cards_qwen3.5-2b_btga_s2000.md) |
 
+> **Practical takeaway (see [docs/findings.md §18](docs/findings.md#18-preserving-rope-on-partial-rope-models-qk_ica_split-vs-rope-btga)):**
+> For **interpreting and cataloging an existing pretrained model** without modifying its weights, unretrofitted
+> rotary/free block-split Stage 1 QK-ICA (`qk_ica_split`, reducing to full-head QK-ICA on NoPE models) is the main
+> recommended technique (`0.0000` KL, seconds–minutes to fit, sparser lower-rank static content routing $B_{h,\text{free}}$,
+> and matched blind legibility on Qwen3.5-2B's 192 free dims). Use bTGA retrofitting (or `btga_rope_split` on
+> partial-RoPE models, `0.0111` e2e KL / `+0.0059` Δloss) when you specifically need a one-sided, 50%-sparse, gated
+> QK architecture for causal interventions or NoPE mid/late-layer gains.
+
 ## Pipeline
 
 Every run executes one four-stage pipeline (`tga-retrofit`, or `python -m tga_retrofit`):

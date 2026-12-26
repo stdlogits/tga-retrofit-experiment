@@ -4,13 +4,16 @@ Measured results for retrofitting **Bilinear Triply Gated Attention (bTGA, condi
 SiLU + per-head Hyperball bilinear routing `B_h` + static query bias `q_sink`, initialized from separate Q-ICA and K-ICA
 bases — into pretrained transformers.
 
-Section 16 documents the ratified canonical bTGA (`DB`) architecture and its escape/initialization ablations, and
-Section 17 documents the switch from attention KL to frozen-gate gated-output relative MSE plus the blind legibility
-test against unretrofitted Stage 1 QK-ICA. Sections 1–15 preserve the historical empirical progression that led here
-(post-norm baseline → DGA `s` → diagonal TGA `S` → blind legibility & channel census → pole-split experiments); obsolete
-code paths and non-canonical summary files from those earlier stages have been pruned from `main`, leaving only the
-canonical bTGA pipeline and canonical summaries in `data/summary/` (`ica_*.md`, `distill_*_btga_s*.md`,
-`cards_*_btga_s*.md`, `btga_*.md`).
+Section 16 documents the ratified canonical bTGA (`DB`) architecture and its escape/initialization ablations, Section 17
+documents the switch from attention KL to frozen-gate gated-output relative MSE plus the blind legibility test against
+unretrofitted Stage 1 QK-ICA, and **Section 18** evaluates RoPE-preserving bTGA variants alongside block-split Stage 1
+QK-ICA (`qk_ica_split`) on partial-RoPE `Qwen/Qwen3.5-2B`, establishing **`qk_ica_split` as the main recommended
+technique for real interpretability and cataloging use** on unmodified pretrained models (with `btga` / `btga_rope_split`
+reserved for when an actual sparse, one-sided, gated architecture is required). Sections 1–15 preserve the historical
+empirical progression that led here (post-norm baseline → DGA `s` → diagonal TGA `S` → blind legibility & channel
+census → pole-split experiments); obsolete code paths and non-canonical summary files from those earlier stages have
+been pruned from `main`, leaving only the canonical bTGA pipeline and canonical summaries in `data/summary/` (`ica_*.md`,
+`distill_*_btga_s*.md`, `cards_*_btga_s*.md`, `btga_*.md`).
 
 ---
 
@@ -1177,3 +1180,128 @@ Per-layer pooled ratings (`bTGA / QK-ICA`, `AUC bTGA > ICA`):
    Limits: two raters from one model family (`gemini-4-neon`, `gemini-4-flash`; no cross-lineage raters), 132 total
    cards across two hybrid models (no dense full-RoPE model), Qwen3.5-2B trained for 2k steps rather than 4k, and raw
    QK-ICA rated on its positive-skew pole only (whereas bTGA is genuinely one-sided).
+
+---
+
+## 18. Preserving RoPE on partial-RoPE models: `qk_ica_split` vs. RoPE bTGA
+
+*Testing whether §17.3's Qwen3.5-2B legibility drop (`AUC 0.394`, `QUERY 0.340`, `L3 0.222`) was caused by stripping
+Qwen3.5-2B's 64/256 rotary dimensions to NoPE, and comparing two RoPE-preserving bTGA designs against both full-head
+(`qk_ica_full`) and rotary/free block-split (`qk_ica_split`) unretrofitted Stage 1 QK-ICA. Code and artifacts live in
+`analysis/btga_rope/` (`fit_split_ica.py`, `rope_btga.py`, `train_eval.py`, `blind_rope.py`) and
+`data/summary/btga_rope_qwen3.5-2b.json`.*
+
+### 18.1 Stage 1 block-split Q/K ICA (`0..63` rotary vs. `64..255` free) on Qwen3.5-2B
+
+Fitting separate live-subspace `logcosh` FastICA bases on Qwen3.5-2B's 64 rotary dimensions and 192 free (NoPE)
+dimensions (same 64 even fit / 64 odd held-out DCLM docs, `T = 512`, `skip = 16`, `rank_tol = 1e-4`) reveals a clean
+structural partition in the unmodified teacher:
+
+| layer | K `rot(64)` kurt (`>3`) / `|cos|` | K `free(192)` kurt (`>3`) / `|cos|` | Q `rot(64)` kurt (`>3`) / `|cos|` | Q `free(192)` kurt (`>3`) / `|cos|` |
+|---|---:|---:|---:|---:|
+| L3 | 1.42 (16.5/64) / 0.69 | **4.34 (117.5/192)** / 0.65 | 1.04 (12.8/64) / 0.63 | **4.25 (115.8/192)** / 0.61 |
+| L7 | 0.83 (7.5/64) / 0.61 | 2.08 (67.0/192) / 0.50 | 0.60 (7.8/64) / 0.58 | 1.90 (64.1/192) / 0.46 |
+| L11 | 0.41 (2.5/64) / 0.68 | 0.65 (24.0/192) / 0.32 | 0.40 (3.8/64) / 0.61 | 0.60 (26.0/192) / 0.37 |
+| L15 | 0.77 (7.5/64) / 0.65 | 1.43 (51.5/192) / 0.38 | 0.53 (7.0/64) / 0.66 | 1.07 (49.0/192) / 0.35 |
+| L19 | 1.11 (8.5/64) / 0.61 | **4.53 (115.0/192)** / 0.65 | 0.72 (7.1/64) / 0.66 | 1.07 (58.8/192) / 0.37 |
+| L23 | 0.77 (11.5/64) / 0.71 | **4.75 (116.5/192)** / 0.71 | 0.51 (6.1/64) / 0.80 | 1.01 (59.1/192) / 0.34 |
+
+The 64 rotary dims are flat and near-Gaussian (`kurt 0.40–1.42`) yet highly replicable (`split-half |cos| 0.58–0.80`) —
+rigid positional axes rather than sparse semantic features — while the heavy-tailed semantic/syntactic structure sits
+in the 192 free dims (`kurt 4.25–4.75` at L3/L19/L23, `115–118/192` dims above kurtosis 3).
+
+### 18.2 Two RoPE-preserving bTGA designs (`Qwen/Qwen3.5-2B`, `2k × B = 16`, `lr = 0.03`, `n_train = 4096`)
+
+Because applying RoPE directly to K-ICA-rotated keys would rotate the wrong subspace, both designs map positional-free
+neurons $u_i = \operatorname{rms\_normalize}(\operatorname{silu}(\operatorname{pin}_q(W_q x_i))) \odot g_h$ and
+$v_j = \operatorname{rms\_normalize}(\operatorname{silu}(\operatorname{pin}_k(W_k x_j)))$ back into native rotary
+coordinates *before* `apply_rope`, with exact linear-logit initialization at step 0 and frozen-gate gated-output
+relative MSE distillation:
+
+- **Design 1 (`btga_rope_full`, general full-head):** initialized from full-256 Q-ICA and K-ICA; adds a per-KV-head
+  Hyperball matrix $C_g \in \mathbb{R}^{d \times d}$ and static `k_sink` (`KV × d`, needed because $\mu_K$ is not
+  gauge-invariant under RoPE) so $\tilde{q}_i = R_i(u_i B_h + q_{\text{sink}})$ and
+  $\tilde{k}_j = R_j(v_j C_g + k_{\text{sink}})$ (`1.12×` teacher QK params).
+- **Design 2 (`btga_rope_split`, partial-RoPE block-split):** initialized from the separate 64-dim rotary and 192-dim
+  free Q/K ICA bases; uses small Hyperball $B_{h,\text{rot}}, C_{g,\text{rot}} \in \mathbb{R}^{64 \times 64}$ +
+  `k_sink_rot` on dims `0..63` and **standard canonical bTGA** ($B_{h,\text{free}} \in \mathbb{R}^{192 \times 192}$,
+  no $C_g$, static content routing edges) on dims `64..255` — **fewer parameters than NoPE bTGA (`1.06×` vs. `1.10×`)**.
+
+| variant | QK params | init rel MSE | final rel MSE | layer KL | e2e KL (Δloss) | `q/k` kurt | lobe-cut Q / K | `qg` max | twins | `cos_init` Q/K (`rot` \| `free`) |
+|---|---:|---:|---:|---:|---:|---|---|---:|---:|---|
+| *§17.2 NoPE `btga_s2000`* | 1.10× | .4520 | .0383 | .1662 | .0148 (+.0097) | 4.48 / 5.02 | .215 / .229 | 8.7 | 0/12 | `0.250 / 0.414` |
+| Design 1 (`btga_rope_full`) | 1.12× | .4096 | .0300 | .1044 | .0119 (+.0074) | 4.14 / 4.62 | .150 / .175 | **2.5** | 0/12 | `0.279 / 0.349` (`0.280/0.347` \| `0.279/0.349`) |
+| **Design 2 (`btga_rope_split`)** | **1.06×** | **.3564** | **.0288** | **.1020** | **.0111 (+.0059)** | 4.14 / 4.58 | **.148** / .208 | 2.6 | **0/12** | **`0.326 / 0.458`** (`0.182/0.219` \| **`0.355/0.490`**) |
+
+Design 2 cuts e2e Δloss by **−39%** vs. NoPE bTGA (`+0.0097 → +0.0059`, also −36% below §16's KL-distilled `+0.0092`),
+cuts e2e KL by −25% (`0.0148 → 0.0111`, `pinned == frozen` exact), drops `q_gain max` 3.3× (`8.7 → 2.6`), and keeps the
+192 free-block neurons tightly anchored to Stage 1 ICA (`cos_init = 0.355` Q / `0.490` K). By contrast, Design 1's
+full-head $C_g$ mixes rotary and free dims and lets `W_k` drift further (`0.349` vs. NoPE's `0.414`).
+
+Directly comparing the `192 × 192` free-block routing matrix $B_{h,\text{free}}$ between unretrofitted `qk_ica_split`
+($B^{\text{init}}_{h,\text{free}} = \operatorname{diag}(s_Q\tau_Q) W_{Q,\text{free}}^{-\top} W_{K,\text{free}}^{-1}
+\operatorname{diag}(s_K\tau_K)$) and distilled `btga_rope_split` shows that **unretrofitted `qk_ica_split` is both
+sparser and dramatically lower-rank** (`row PR = 34.8` vs. `44.8`; singular-value `sv_PR = 20.7` vs. `112.4`, because
+`NorMuonH` Newton-Schulz whitens $B_{h,\text{free}}$ toward high rank).
+
+### 18.3 4-way blind legibility test on Qwen3.5-2B (`144` cards, `Neon` + `Flash`, $\rho = 0.887$)
+
+Using §17.3's exact leak-free card format on the same 128 unseen DCLM documents (`line >= 15000`), we sampled `36`
+units per condition (`3 KEY + 3 QUERY` per layer × 6 layers = `144` shuffled cards) across all four conditions
+simultaneously, rated blind by `gemini-4-neon` and `gemini-4-flash` (inter-rater Spearman $\rho = 0.887$):
+
+| condition | ALL mean (clean, both ≥4) | KEY mean (clean) | QUERY mean (clean) | AUC vs `qk_ica_full` `[95% CI]` | AUC vs `qk_ica_split` `[95% CI]` |
+|---|---:|---:|---:|---:|---:|
+| **`btga_rope_split` (Design 2)** | **2.85 (30.6%)** | **3.11 (38.9%)** | **2.58 (22.2%)** | **0.473** `[.339, .609]` | **0.475** `[.344, .609]` |
+| `btga_rope_full` (Design 1) | 2.53 (22.2%) | 2.67 (33.3%) | 2.39 (11.1%) | 0.409 `[.284, .542]` | 0.403 `[.275, .533]` |
+| **`qk_ica_split`** *(raw Stage 1)* | **2.92 (36.1%)** | **3.19 (44.4%)** | 2.64 (27.8%) | 0.495 `[.361, .629]` | — |
+| `qk_ica_full` *(raw Stage 1)* | 2.90 (38.9%) | 2.92 (38.9%) | **2.89 (38.9%)** | — | — |
+
+Head-to-head **Design 2 > Design 1:** `AUC = 0.579 [.451, .704]` (`Neon 0.577`, `Flash 0.568`; `KEY 0.594`, `QUERY 0.539`).
+
+Per-layer pooled means (`btga_rope_split / btga_rope_full / qk_ica_split / qk_ica_full`):
+L3 **`4.00`** `/ 3.75 / 3.67 / 3.83` (`67%` clean — L3 completely rescued from NoPE's `2.92`), L7 `3.17 / 2.50 / 3.33 / 4.08`,
+L11 `2.17 / 2.08 / 3.00 / 1.17`, L15 `2.25 / 2.00 / 1.75 / 1.17`, L19 `2.33 / 3.00 / 2.00 / 3.33`, L23 `3.17 / 1.83 / 3.75 / 3.83`.
+
+Stratifying the split conditions by rotary (`0..63`, 25% of dims) vs. free (`64..255`, 75% of dims) isolates the entire
+remaining gap:
+
+| split condition & block | n | mean (clean) | KEY mean | QUERY mean |
+|---|---:|---:|---:|---:|
+| **`btga_rope_split` — `free` (`64..255`)** | 25 | **3.26 (44.0%)** | **3.46** | **3.04** |
+| **`qk_ica_split` — `free` (`64..255`)** | 25 | 3.14 (**48.0%**) | 3.38 | 2.88 |
+| `btga_rope_split` — `rot` (`0..63`) | 11 | 1.91 (0.0%) | 2.20 | 1.67 |
+| `qk_ica_split` — `rot` (`0..63`) | 11 | 2.41 (9.1%) | 2.70 | 2.17 |
+
+- On the **192 free (content) dims**, `btga_rope_split` matches/edges out `qk_ica_split` on both sides (`mean 3.26` vs.
+  `3.14`, `AUC = 0.503 [.339, .659]`, with clean free-block units across depth such as `L3 Q h4 c109` `you/your`,
+  `L3 Q h5 c144` all-caps acronyms, `L3 K h0 c187` `such as / like` exemplifiers, `L3 Q h2 c221` opening `(`,
+  `L7 Q h0 c253` `standard/normally/default`, and `L23 K h0 c154` seasons/years).
+- The entire `-0.07` overall gap (`2.85` vs. `2.92`) comes from the **64 rotary dims** (`1.91` vs. `2.41`, `0%` clean),
+  which are positional machinery rather than semantic units.
+
+### 18.4 Practical recommendation: `qk_ica_split` as the main technique for real use
+
+Putting §§9, 10, 17, and 18 together gives a sharp operational split:
+
+1. **Primary technique for real interpretability, cataloging, and circuit reading on pretrained models: unretrofitted
+   block-split QK-ICA (`qk_ica_split`, reducing to full-head `qk_ica` when `rotary_dim == 0`).**
+   - **Zero fidelity loss (`0.0000` KL / `0.0000` Δloss):** exact invertible basis on the unmodified teacher weights.
+   - **Negligible cost:** fits in seconds–minutes from 64 documents with no training cache, distillation, or tuning.
+   - **Exact content/position split & sparser static routing:** on partial-RoPE models, the unmodified teacher logit
+     decomposes exactly as
+     $$s_{ij} = \underbrace{\langle R_i q_{T,\text{rot}}(i), R_j k_{T,\text{rot}}(j)\rangle}_{\text{rotary positional block}} + \underbrace{\big(z_{Q,\text{free}}(i)\, B^{\text{init}}_{h,\text{free}} + b^{\text{init}}_{\text{sink,free}}\big) \cdot z_{K,\text{free}}(j)}_{\text{exact static content routing}},$$
+     giving a sparser, lower-rank $B^{\text{init}}_{h,\text{free}}$ (`row PR 34.8`, `sv_PR 20.7`) than distilled
+     `btga_rope_split` (`44.8`, `112.4`) while matching it on blind legibility (`3.14 / 48%` clean on the free dims;
+     `2.92 / 36.1%` overall).
+   - **Practical caveat:** `qk_ica_split` is linear and two-sided (~55%/45% `+`/`−` energy split, dense `PR ~ 49`), so
+     high-kurtosis channels carry two poles (both worth cataloging) and attribution includes `(--)` double-negative
+     edges.
+2. **When to retrofit bTGA (`btga` on native-NoPE; `btga_rope_split` on partial-RoPE):** when you specifically need a
+   **one-sided, 50%-sparse, ON/OFF gated QK architecture** (eliminating `(--)` edges and halving activation PR for
+   clean single-neuron ablation/steering, or testing condition `DB` without pretraining from scratch) — or on
+   native-NoPE models like Olmicro-810M where gated-output bTGA lifts mid/late layer legibility above raw QK-ICA
+   (§17.3: `AUC 0.576`, `QUERY 0.676`, `L9 0.770`, `L14 0.780`).
+
+   Limits: one partial-RoPE model (`Qwen/Qwen3.5-2B`, 2k steps), two Gemini blind raters (`gemini-4-neon`,
+   `gemini-4-flash`; no cross-lineage raters), and raw `qk_ica_split` rated on its positive-skew pole only.
