@@ -1,4 +1,4 @@
-"""Model-general attention adapter built on ``relp.adapters``, ``relp.rules``, and ``neuron_lens.models.arch``.
+"""Model-general attention adapter built on ``relp.adapters``, ``relp.rules``, and ``neuron_lens.models.geometry``.
 
 Supports every causal LM family ``neuron_lens`` covers (Qwen3.5, Qwen3, OLMo 3, Olmo Hybrid,
 Olmicro, Gemma 4, GPT-NeoX/Pythia) without branching on model names:
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
-from neuron_lens.models import arch
+from neuron_lens.models import geometry
 from relp.adapters import decoder_stack
 from relp.adapters import module as relp_module
 from relp.adapters import parts as relp_parts
@@ -301,7 +301,7 @@ class ModelAdapter:
         self.lm = lm
         self.stack = decoder_stack(lm)
         self.cfg = self.stack.config
-        self.layout = arch.layout(model_id)
+        self.layout = geometry.layout(model_id)
         self.specs: dict[int, AttnSpec] = {}
         self.modules: dict[int, nn.Module] = {}
 

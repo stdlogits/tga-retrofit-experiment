@@ -515,8 +515,8 @@ def generate_goodfire_cards(
     device: torch.device,
 ) -> str:
     """Generate by-eye S/R-lens cards for Goodfire's top credit-carrying (q_a, k_b) pairs."""
-    from neuron_lens.estimator import metric
-    from neuron_lens.models import anatomy, arch
+    from neuron_lens.estimator import lenses, metric
+    from neuron_lens.models import anatomy, geometry, projections
     from neuron_lens.units import mlp as mlp_neurons
     from neuron_lens.units.readout import layer_reads, s_tops
     from neuron_lens.units.readout import load as load_readout_tables
@@ -543,12 +543,14 @@ def generate_goodfire_cards(
         return f"{pre}{mark[0]}{mid}{mark[1]}{post}"
 
     keep, unembed, gamma, emb = load_readout_tables(model_id, device)
-    r_fit, s_fit = arch.fits(model_id)
-    J_out = arch.lens(model_id, "R_out", r_fit)
-    K_out = arch.lens(model_id, "S_out", s_fit)
+    r_fit, s_fit = lenses.fits(model_id)
+    J_in_all = lenses.attn_in_lens(model_id, "R", r_fit, conditioned=False)
+    _, HR_in_all = lenses.attn_in_hess(model_id, "R", r_fit, hess_side="in")
+    assert HR_in_all is not None
+    K_in_all = lenses.attn_in_lens(model_id, "S", s_fit, conditioned=True)
     cap = mlp_neurons.softcap(model_id)
-    centre = arch.centred(model_id)
-    layout = arch.layout(model_id)
+    centre = geometry.centred(model_id)
+    layout = geometry.layout(model_id)
     tok_strs = [repr(tok.decode([int(keep[i])]))[1:-1].replace("|", "¦") for i in range(keep.numel())]
 
     lines = [
@@ -568,15 +570,19 @@ def generate_goodfire_cards(
         # S/R lens reads on encoder rows W_q, W_k
         lay = layout[l]
         parts = anatomy.layer_parts(model_id, l)
-        g1 = None if parts.n1 is None else arch.norm_scale(model_id, lay, parts.n1, device)
+        g1 = None if parts.n1 is None else projections.norm_scale(model_id, lay, parts.n1, device)
         wq_cat, wk_cat, dq, dk = st.stacked_weights()
         wq_scaled = _scale_input_rows(wq_cat.detach().to(device), g1, model_id)
         wk_scaled = _scale_input_rows(wk_cat.detach().to(device), g1, model_id)
         has_prev = l > 0
         s2 = metric.s2(model_id, "in", l, device) if has_prev else None
-        J_in = J_out[l - 1].to(device) if has_prev else None
-        K_in = K_out[l - 1].to(device) if has_prev else None
-        G_mat = metric.read_metric(model_id, J_in, s2) if has_prev else None
+        J_in = J_in_all[l].to(device) if has_prev else None
+        K_in = K_in_all[l].to(device) if has_prev else None
+        G_mat = (
+            metric.read_metric(model_id, J_in, s2, HR_in_all[l].to(device))
+            if has_prev and J_in is not None and s2 is not None
+            else None
+        )
 
         def _read_side(
             cov: Tensor,

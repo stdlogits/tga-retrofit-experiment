@@ -14,8 +14,8 @@ import random
 from pathlib import Path
 
 import torch
-from neuron_lens.estimator import metric
-from neuron_lens.models import anatomy, arch
+from neuron_lens.estimator import lenses, metric
+from neuron_lens.models import anatomy, geometry, projections, registry
 from neuron_lens.units import mlp as mlp_neurons
 from neuron_lens.units.readout import layer_reads, s_tops
 from neuron_lens.units.readout import load as load_readout_tables
@@ -126,12 +126,14 @@ def generate_rope_blind_dataset(
         torch.mps.empty_cache()
 
     keep, unembed, gamma, emb = load_readout_tables(model_id, device)
-    r_fit, s_fit = arch.fits(model_id)
-    J_out = arch.lens(model_id, "R_out", r_fit)
-    K_out = arch.lens(model_id, "S_out", s_fit)
+    r_fit, s_fit = lenses.fits(model_id)
+    J_in_all = lenses.attn_in_lens(model_id, "R", r_fit, conditioned=False)
+    _, HR_in_all = lenses.attn_in_hess(model_id, "R", r_fit, hess_side="in")
+    assert HR_in_all is not None
+    K_in_all = lenses.attn_in_lens(model_id, "S", s_fit, conditioned=True)
     cap = mlp_neurons.softcap(model_id)
-    centre = arch.centred(model_id)
-    layout = arch.layout(model_id)
+    centre = geometry.centred(model_id)
+    layout = geometry.layout(model_id)
     tok_strs = [repr(tok.decode([int(keep[i])]))[1:-1].replace("|", "¦") for i in range(keep.numel())]
 
     rng = random.Random(seed)
@@ -222,20 +224,20 @@ def generate_rope_blind_dataset(
         # S/R lens reads
         lay = layout[l]
         parts = anatomy.layer_parts(model_id, l)
-        g1 = None if parts.n1 is None else arch.norm_scale(model_id, lay, parts.n1, device)
+        g1 = None if parts.n1 is None else projections.norm_scale(model_id, lay, parts.n1, device)
         try:
             s2 = metric.s2(model_id, "in", l, device)
         except (OSError, RuntimeError, ValueError, KeyError, FileNotFoundError):
             from huggingface_hub import hf_hub_download
 
-            sc_path = hf_hub_download(arch.homes(model_id)[0], f"{arch.stem(model_id)}/scale.pt")
+            sc_path = hf_hub_download(registry.homes(model_id)[0], f"{registry.stem(model_id)}/scale.pt")
             sig = torch.load(sc_path, weights_only=True, map_location="cpu")["in"][l].float()
             S_mat, L_mat, L_inv = metric.from_cov(torch.diag(sig.pow(2)), metric.norm_weight(model_id, "in", l))
             s2 = S_mat.to(device)
             s2._metric_pack = (L_mat.to(device), L_inv.to(device))
-        J_in = J_out[l - 1].to(device)
-        K_in = K_out[l - 1].to(device)
-        G_mat = metric.read_metric(model_id, J_in, s2)
+        J_in = J_in_all[l].to(device)
+        K_in = K_in_all[l].to(device)
+        G_mat = metric.read_metric(model_id, J_in, s2, HR_in_all[l].to(device))
 
         rows_list = []
         for cond, side, hi, ci in sampled:
