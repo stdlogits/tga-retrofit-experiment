@@ -1305,3 +1305,82 @@ Putting §§9, 10, 17, and 18 together gives a sharp operational split:
 
    Limits: one partial-RoPE model (`Qwen/Qwen3.5-2B`, 2k steps), two Gemini blind raters (`gemini-4-neon`,
    `gemini-4-flash`; no cross-lineage raters), and raw `qk_ica_split` rated on its positive-skew pole only.
+
+---
+
+## 19. Retrofitting bGDN (`C`) onto ordinary GDN via LM uptraining (`Olmicro-810M-base`)
+
+*Testing the Gated DeltaNet analog of bTGA retrofitting: inserting `pretrain-experiment` condition `C`'s per-head
+identity-initialized Hyperball routing matrix $B_h \in \mathbb{R}^{128 \times 128}$ ($\tilde{q}_h = \operatorname{l2norm}(q_h)\, B_h$,
+Frobenius radius $\sqrt{128}$) into the 12 ordinary GDN layers (`L0–3, L5–8, L10–13`, 16 heads × 128 key dim, `3.15M`
+new parameters) of `allenai/olmicro-810m-base`. Unlike softmax attention → bTGA, ordinary GDN already applies
+`conv1d → SiLU → L2norm` to both Q and K, so $B_h = I$ matches unmodified Olmicro-810M-base at step 0 (`32`-doc CE
+`2.87906` vs. `2.87886`, `KL = 0.00030`) with zero teacher-distillation error. Uptraining therefore uses end-to-end
+next-token cross-entropy loss on DCLM (`23,714` unique training docs, `T = 512`), comparing strictly matched arms over
+identical document order with `NorMuonH` (Hyperball on `q_proj`, `k_proj`, `B_h`) + `NAdam` (`q_conv_w`, `k_conv_w`)
+and WSD+`rsqrt` cooldown to 0, evaluated on `128` held-out DCLM docs and `128` OOD Code docs (`act-code.jsonl`).
+Code lives in `analysis/bgdn_retrofit/`; compact results and top off-diagonal edge cards live in
+`data/summary/bgdn_olmicro-810m-base.json` and `data/summary/cards_olmicro-810m-base_bgdn_b_only_s500.md`.*
+
+### 19.1 LR screen (`150` steps × `B = 16` = `1.23M` tokens)
+
+Because Olmicro-810M-base's GDN weights are already converged, `NorMuonH` LRs in the local-distillation range
+(`≥ 1e-3` on `W_q/W_k`, `≥ 3e-3` on `B_h`) over-perturb the pretrained minimum (`bgdn_b_only` at `lr = 3e-2` jumps
+`+0.080` DCLM / `+0.146` Code as `cos(B, I)` falls to `0.664`). Lowering LR recovers a clean U-curve peaking around
+`lr = 1e-4` (`B = 16`) for `W_q/W_k` (`gdn_qk -0.00254` DCLM / `-0.00038` Code; `bgdn_qk -0.00287` / `-0.00019`) and
+`lr = 5e-4..1e-3` for `B_h` alone (`bgdn_b_only` at `1e-3`: `-0.00293` DCLM / `-0.00008` Code, `KL = 0.00357`; at
+`5e-4`: `-0.00223` DCLM / `-0.00066` Code).
+
+### 19.2 Matched `500`-step uptraining (`B = 32`, `8.19M` unique DCLM tokens) & surgical `B_h` decomposition
+
+| arm | trainable | opt / lr (`B_h` lr) | val DCLM (`Δ`) | val Code OOD (`Δ`) | KL vs base | `cos(B, I)` / `off_E` | `Q / K` kurt (rot) | `Q / K` pos | `uSurv` |
+|---|---:|---|---:|---:|---:|---|---|---|---:|
+| `base` | 0 | — | `2.89113` | `1.55956` | `0.00000` | — | `0.88 / 0.71` (`0.09 / 0.00`) | `.489 / .482` | — |
+| `gdn_qk_s500` | `50.5M` | `NorMuonH 2e-4` | **`2.88568` (`-0.00545`)** | `1.55921` (`-0.00035`) | `0.00848` | — | `0.88 / 0.70` | `.489 / .482` | — |
+| **`bgdn_b_only_s500`** | **`3.15M`** | **`NorMuonH 1e-3`** | `2.88576` (`-0.00537`) | **`1.55904` (`-0.00052`)** | **`0.00804`** | `0.9975 / 0.49%` | `0.88 / 0.71` | `.489 / .482` | `1.001` |
+| `bgdn_qk_s500` | `53.7M` | `NorMuonH 2e-4` (`1e-3`) | `2.88579` (`-0.00534`) | `1.56063` (`+0.00107`) | `0.01302` | `0.9977 / 0.46%` | `0.88 / 0.70` | `.489 / .482` | `1.001` |
+| `bgdn_qk_push_s500` | `53.7M` | `NorMuonH 1e-3` (`3e-3`) | `2.89637` (`+0.00524`) | `1.57928` (`+0.01972`) | `0.02872` | `0.9811 / 3.72%` | `0.84 / 0.65` | `.489 / .482` | `0.999` |
+| `bgdn_b_only_nadam_s500` | `3.15M` | `NAdam 1e-3` | `2.89042` (`-0.00071`) | `1.56831` (`+0.00875`) | `0.01891` | `0.9810 / 3.73%` | `0.88 / 0.71` | `.489 / .482` | `1.071` |
+
+Zero-retrain inference ablations isolating diagonal gain rescaling (`diag_only`), pure off-diagonal routing
+(`offdiag_only`: `diag(B_h) = 1`), and non-negative routing (`pos_only`: `B_h.clamp_min(0)`):
+
+| arm | full DCLM | `diag_only` DCLM | `offdiag_only` (`I + off`) | `pos_only` (`B ≥ 0`) | full / `diag` / `off` Code | `diag_work` / `neg_B_work` |
+|---|---:|---:|---:|---:|---|---|
+| **`bgdn_b_only_s500`** | **`2.88576`** | `2.89106` | **`2.88589`** | `2.88799` | **`1.55904`** / `1.55967` / **`1.55904`** | `53.5%` / `23.2%` |
+| `bgdn_qk_s500` | `2.88579` | `2.88642` | `2.88582` | `2.88613` | `1.56063` / `1.55917` / `1.56068` | `54.7%` / `22.6%` |
+| `bgdn_qk_push_s500` | `2.89637` | `2.89257` | `2.89648` | `2.89639` | `1.57928` / `1.57077` / `1.57945` | `32.8%` / `33.6%` |
+| `bgdn_b_only_nadam_s500` | `2.89042` | `2.89111` | `2.89039` | `2.88883` | `1.56831` / `1.55975` / `1.56830` | `34.2%` / `32.9%` |
+
+### 19.3 Key takeaways
+
+1. **Pretrained ordinary GDN stays locked in its 1-to-1 basin — uptraining does not reproduce from-scratch bGDN
+   reorganization.** In the clean regime `B_h` stays at `cos(B, I) = 0.9975` (`0.49%` off-diagonal L2 energy, growing
+   gently with depth from `0.35%` at L0 to `0.57%` at L13), nowhere near from-scratch Sprout 1.1 bGDN's
+   `cos(B, I) = 0.14–0.28`. Pushing `B_h` further off `I` (`cos(B, I) = 0.981` under `bgdn_qk_push` or unconstrained
+   `NAdam 1e-3`, where per-entry RMS scaling takes ~3× larger off-diagonal steps than `NorMuonH`'s spectral scaling)
+   hurts both DCLM and OOD Code (`diag_only` beats `full` on both) and slightly softens Q/K kurtosis (`0.88/0.71 →
+   0.84/0.65`).
+2. **As a frozen-QK cross-channel adapter, `bgdn_b_only` matches 16× larger QK uptraining via pure off-diagonal
+   routing.** Training only `3.15M` `B_h` params on frozen `W_q`/`W_k`/`conv1d` captures 97% of `50.5M`-param
+   `gdn_qk_s500`'s DCLM gain (`-0.00537` vs. `-0.00545`), edges it out on OOD Code (`-0.00052` vs. `-0.00035`), and
+   stays closer to `base` (`KL = 0.00804` vs. `0.00848`). Diagonal rescaling alone is inert (`-0.00007` DCLM,
+   `+0.00011` Code); `offdiag_only` carries **98% of the DCLM gain and 100% of the Code gain** (`46.5%` of L1
+   adjacent-token bilinear work), and zeroing negative repulsive entries (`pos_only`) loses **42%** of the DCLM gain
+   (`-0.00537 → -0.00314`).
+3. **Joint `bgdn_qk` adds nothing over `gdn_qk`, and triggers zero query-linearization escape.** Once `W_q`/`W_k`
+   are trainable, `bgdn_qk_s500` ties `gdn_qk_s500` on DCLM while degrading OOD Code (`+0.00107`, reverted to
+   `-0.00039` by zeroing `offdiag(B_h)`). Unlike unpinned bTGA (§16.3), `Q_pos_rate = 0.489`, `K_pos_rate = 0.482`,
+   `mean_u_surv = 0.999–1.001`, and `lobeCut dQ` (`+0.243..+0.261` vs. base `+0.251`) show zero linearization or
+   negative-lobe escape.
+4. **By-eye top off-diagonal edges are replicable across arms and optimizers.** The same high-work edges emerge
+   independently in `bgdn_b_only_s500`, `bgdn_qk_s500`, and `bgdn_b_only_nadam_s500`
+   (`data/summary/cards_olmicro-810m-base_bgdn_b_only_s500.md`), including attribution verbs → proper surnames
+   (`L13 h9 q120 → k86`, `B = +0.023`), sentence-end punctuation attracting list/paragraph breaks (`L0 h1 q102 → k23`,
+   `+0.026`) while repelling mid-clause nouns (`q102 → k16`, `-0.026`), sparse clause boundaries → paragraph openers
+   (`L8 h11 q110 → k15`, `+0.022`, `Q kurt = 28.2`), and discourse connectives repelling proper-noun keys
+   (`L13 h1 q50 → k127`, `-0.022`). Because Olmicro-810M-base's native GDN channels are relatively dense (`Q/K kurt
+   0.88/0.71`, `Q/K PR 7.9/12.7`), many top-L1-work edges still involve high-rate structural channels.
+
+   Limits: one model (`allenai/olmicro-810m-base`), 8.19M unique DCLM tokens (`bgdn_b_only` still descending at step
+   500), one seed per arm, and no reverse-retrofit test (`Sprout 1.1 bGDN → ordinary GDN`) yet.
