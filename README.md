@@ -1,117 +1,162 @@
 # tga-retrofit-experiment
 
-Retrofitting **Bilinear Triply Gated Attention (bTGA, `pretrain-experiment` condition `DB`)** into pretrained transformers
-so every attention layer's queries and keys become separate, one-sided, 50%-sparse dictionaries coupled through an
-explicit per-head bilinear routing table. Built on [neuron-lens](https://github.com/stdlogits/neuron-lens).
+Retrofitting bilinear QK routing into pretrained hybrid transformers across both attention families:
 
-## How canonical bTGA works
+1. **bTGA retrofit (canonical condition `DB`, gated-output relative MSE)** — replacing pretrained softmax attention
+   layers with pinned pre-norm SiLU on both queries and keys, a per-head Hyperball routing matrix $B_h$, and a static
+   query bias $q_{\text{sink}}$, initialized from separate Q-ICA and K-ICA bases and distilled locally on
+   **frozen-gate gated-output relative MSE** via fused SDPA.
+2. **bGDN retrofit (condition `C`, LM uptraining)** — inserting identity-initialized per-head Hyperball routing
+   matrices $B_h$ into pretrained ordinary Gated DeltaNet (GDN) layers (`allenai/olmicro-810m-base`) with exact step-0
+   equivalence (`KL = 0.00030`) and uptraining end-to-end on next-token cross-entropy.
 
-Standard softmax attention computes $q_h(x_i) \cdot k_g(x_j)$ with rotational $GL(d)$ symmetry between queries and keys,
-so individual channels are not privileged features. Canonical bTGA replaces each attention layer's QK path with NoPE
-(no RoPE), pre-norm SiLU gates on both sides, a per-head Hyperball routing matrix $B_h \in \mathbb{R}^{d \times d}$, and
-a per-head static query bias $b_{\text{sink},h} \in \mathbb{R}^{d}$:
+Built on [`stdlogits/core`](https://github.com/stdlogits/core) (`sprout-lm`, `rslens`, `relp-lm`) and
+[`neuron-lens`](https://github.com/stdlogits/neuron-lens). Full experimental details, ablations, blind legibility
+evaluations, and by-eye routing edge reads live in [docs/findings.md](docs/findings.md).
+
+---
+
+## Headline results
+
+### 1. bTGA retrofit with gated-output relative MSE
+
+Distilling locally against the frozen teacher's **gated attention block output**
+$\|o_{\text{proj}}(G_T \odot (A_S V)) - o_{\text{proj}}(G_T \odot (A_T V))\|_F^2 / \|y_T\|_F^2$
+(keeping $V$, output gate $G_T$, and $o_{\text{proj}}$ strictly frozen) stops spending capacity on low-value or
+gated-out attention weights, reallocating it to high-impact residual routing. Compared against earlier attention-KL
+distillation on `Olmicro-810M-base`, gated-output MSE cuts end-to-end $\Delta\text{loss}$ by **36%**
+(`+0.0056 → +0.0036`), lifts Q/K excess kurtosis by `+31% / +20%` (`3.97 / 4.61`), eliminates twin-key duplication
+(`0/24`), and achieves exact `freeze()` parity to 4 decimal places (`64` held-out DCLM docs e2e, `32` per-layer):
+
+| model | variant | QK params | steps (tokens) | init e2e KL (Δloss) | frozen e2e KL (Δloss) | rel MSE | gap closed | q / k rate | q / k kurt | twins | cards |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|---:|---|
+| **Olmicro-810M-base** *(3 NoPE attn layers)* | canonical NoPE `btga_s4000` | 1.09× | 4k (32.8M) | .1202 (+.1139) | **.0051 (+.0036)** | **.0043** | **96%** | **.49 / .48** | **3.97 / 4.61** | **0/24** | [cards](data/summary/cards_olmicro-810m-base_btga_s4000.md) |
+| **Qwen3.5-2B** *(6 partial-RoPE attn layers)* | canonical NoPE `btga_s2000` | 1.10× | 2k (16.4M) | .2560 (+.2345) | .0148 (+.0097) | .0383 | 94% | .49 / .48 | 4.48 / 5.02 | 0/12 | [cards](data/summary/cards_qwen3.5-2b_btga_s2000.md) |
+| **Qwen3.5-2B** *(6 partial-RoPE attn layers)* | RoPE-preserving `btga_rope_split` | **1.06×** | 2k (16.4M) | — | **.0111 (+.0059)** | **.0288** | — | **.49 / .48** | **4.14 / 4.58** | **0/12** | [summary](data/summary/btga_rope_qwen3.5-2b.json) |
+
+Key takeaways from the gated-output bTGA study ([docs/findings.md §1](docs/findings.md#1-canonical-btga-retrofit-gated-output-relative-mse)):
+
+- **Native-NoPE blind legibility win:** On `Olmicro-810M-base` (`60` blinded cards on unseen DCLM docs, two raters,
+  Spearman $\rho = 0.859$), gated-output bTGA edges out unretrofitted Stage 1 QK-ICA overall (`2.58` vs. `2.33`,
+  `AUC = 0.576`) and wins cleanly on **QUERY units** (`2.87` vs. `2.23`, `AUC = 0.676`) and mid/late layers
+  **L9 (`AUC = 0.770`)** and **L14 (`AUC = 0.780`)**.
+- **Partial-RoPE rescue (`btga_rope_split`):** Stripping `Qwen3.5-2B`'s 64/256 rotary dims to NoPE forces `W_q` off
+  its Stage 1 ICA basis (`cos_init = 0.250`) and hurts query legibility (`AUC = 0.394`). Preserving RoPE on dims
+  `0..63` while applying canonical bTGA on the 192 free dims (`btga_rope_split`) cuts $\Delta\text{loss}$ by **39%**
+  (`+0.0097 → +0.0059`) with fewer parameters (`1.06×`) and matches unretrofitted `qk_ica_split` on free-block blind
+  legibility (`3.26` vs. `3.14`, `AUC = 0.503`).
+- **Practical guide (`qk_ica_split` vs. bTGA):** For zero-KL (`0.0000`) cataloging and circuit reading of unmodified
+  pretrained weights, unretrofitted rotary/free block-split Stage 1 QK-ICA (`qk_ica_split`, reducing to full-head
+  QK-ICA on NoPE models) is fast and yields a sparser, lower-rank static content matrix $B^{\text{init}}_{h,\text{free}}$.
+  Retrofit bTGA (`btga` on native-NoPE; `btga_rope_split` on partial-RoPE) when you need a genuinely **one-sided,
+  50%-sparse, gated QK architecture** for causal interventions or NoPE mid/late-layer query legibility.
+
+### 2. bGDN retrofit on pretrained Gated DeltaNet (`Olmicro-810M-base`)
+
+Inserting identity-initialized per-head Hyperball matrices $B_h \in \mathbb{R}^{128 \times 128}$ (`3.15M` new params)
+into all 12 ordinary GDN layers (`L0–3, L5–8, L10–13`) of `allenai/olmicro-810m-base` preserves exact step-0 logits
+(`KL = 0.00030`) because ordinary GDN already applies `conv1d → SiLU → L2norm` to Q and K. Uptraining matched arms on
+identical `8.19M` unique DCLM tokens (`500` steps × `B = 32`, `T = 512`, `NorMuonH` + `NAdam`, WSD+`rsqrt`), evaluated
+on `128` held-out DCLM docs and `128` OOD Code docs ([docs/findings.md §2](docs/findings.md#2-bgdn-retrofit-on-pretrained-gated-deltanet-olmicro-810m-base)):
+
+| arm | trainable params | optimizer / lr (`B_h` lr) | val DCLM (`Δ`) | val Code OOD (`Δ`) | KL vs. base | `cos(B, I)` / `off_E` | `Q / K` pos | `uSurv` |
+|---|---:|---|---:|---:|---:|---|---|---:|
+| `base` | 0 | — | `2.89113` | `1.55956` | `0.00000` | — | `.489 / .482` | — |
+| `gdn_qk_s500` | `50.5M` | `NorMuonH 2e-4` | **`2.88568` (`-0.00545`)** | `1.55921` (`-0.00035`) | `0.00848` | — | `.489 / .482` | — |
+| **`bgdn_b_only_s500`** | **`3.15M`** | **`NorMuonH 1e-3`** | `2.88576` (`-0.00537`) | **`1.55904` (`-0.00052`)** | **`0.00804`** | `0.9975 / 0.49%` | `.489 / .482` | `1.001` |
+| `bgdn_qk_s500` | `53.7M` | `NorMuonH 2e-4` (`1e-3`) | `2.88579` (`-0.00534`) | `1.56063` (`+0.00107`) | `0.01302` | `0.9977 / 0.46%` | `.489 / .482` | `1.001` |
+| `bgdn_qk_push_s500` | `53.7M` | `NorMuonH 1e-3` (`3e-3`) | `2.89637` (`+0.00524`) | `1.57928` (`+0.01972`) | `0.02872` | `0.9811 / 3.72%` | `.489 / .482` | `0.999` |
+| `bgdn_b_only_nadam_s500` | `3.15M` | `NAdam 1e-3` | `2.89042` (`-0.00071`) | `1.56831` (`+0.00875`) | `0.01891` | `0.9810 / 3.73%` | `.489 / .482` | `1.071` |
+
+Key takeaways from the bGDN retrofit study ([data/summary/bgdn_olmicro-810m-base.json](data/summary/bgdn_olmicro-810m-base.json),
+[cards](data/summary/cards_olmicro-810m-base_bgdn_b_only_s500.md)):
+
+- **Ordinary GDN stays locked in its 1-to-1 basin:** In the clean regime `B_h` remains near identity
+  (`cos(B, I) = 0.9975`, `0.49%` off-diagonal L2 energy), far from from-scratch bGDN reorganization (`cos(B, I) ≈
+  0.14–0.28`). Pushing `B_h` further off `I` (`bgdn_qk_push` or unconstrained `NAdam 1e-3`, `cos(B, I) = 0.981`)
+  degrades both DCLM and OOD Code.
+- **Frozen-QK `B_h` is a remarkably efficient cross-channel adapter:** Training only `3.15M` `B_h` parameters on frozen
+  `W_q`/`W_k`/`conv1d` (`bgdn_b_only_s500`) captures **97%** of `16×` larger `50.5M`-param `gdn_qk_s500`'s DCLM gain
+  (`-0.00537` vs. `-0.00545`), beats it on OOD Code (`-0.00052` vs. `-0.00035`), and stays closer to the base model
+  (`KL = 0.00804` vs. `0.00848`).
+- **The gain is purely off-diagonal and signed, with zero escape:** Zero-retrain inference ablations show diagonal
+  rescaling is inert (`diag_only = 2.89106`), pure off-diagonal routing (`offdiag_only`: `diag(B_h) = 1`) carries
+  **98% of the DCLM gain and 100% of the Code gain** (`46.5%` of L1 adjacent-token bilinear work), and zeroing
+  repulsive negative entries (`pos_only`) loses **42%** of the DCLM gain (`2.88576 → 2.88799`). Unlike unpinned bTGA,
+  GDN's native `conv1d → SiLU → L2norm` shows zero query-linearization or negative-lobe escape (`uSurv = 1.001`).
+
+---
+
+## Methods
+
+### Canonical bTGA (`tga_retrofit`)
+
+Canonical bTGA replaces each attention layer's QK path with NoPE, pinned pre-norm SiLU on both sides, a per-head
+Hyperball routing matrix $B_h \in \mathbb{R}^{d \times d}$ ($\|B_h\|_F = \sqrt{d}$), and a per-head static query bias
+$q_{\text{sink},h} \in \mathbb{R}^{d}$:
 
 ```text
 z_{q,h} = W_{q,h} x + b_{q,h}              # pinned to zero mean / unit std during distillation, folded at freeze()
 u_h     = rms_normalize(silu(z_{q,h})) ⊙ g_h   (g_h >= 1e-4)
-q̃_h     = u_h B_h + b_{sink,h}             # routed query passed to standard SDPA (||B_h||_F = sqrt(d))
+q̃_h     = u_h B_h + q_{sink,h}             # routed query passed to fused SDPA (||B_h||_F = sqrt(d))
 
 z_{k,g} = W_{k,g} x + b_{k,g}              # pinned to zero mean / unit std during distillation, folded at freeze()
 v_g     = rms_normalize(silu(z_{k,g}))     # cached key neurons (KV-cache shape unchanged)
 ```
 
-Every piece plays a distinct role:
+- **Separate Q-ICA and K-ICA init:** Stage 1 fits live-subspace `logcosh` FastICA independently per query head and per
+  KV head (with exact invertible nullspace completion when rank-deficient and skew orientation onto SiLU's pass side)
+  and absorbs them into $(W_q, W_k, B_h, q_{\text{sink}})$ so initial linear logits match the teacher up to a per-head
+  scalar calibrated by `q_gain`.
+- **Both Q/K pinning + `q_sink`:** Key pinning prevents softmax shift escape; query pinning prevents rank-1
+  left-nullspace query linearization ($c^\top B_h = 0$); and `q_sink` carries the non-gauge query mean $\mu_Q$ (such
+  as document-start sink preferences, whose position-0 values are non-null) so pinned query neurons stay 50%-sparse
+  without negative-lobe workarounds.
+- **Frozen-gate gated-output relative MSE + `freeze()`:** Distillation minimizes
+  $\|o_{\text{proj}}(G_T \odot (A_S V)) - o_{\text{proj}}(G_T \odot (A_T V))\|_F^2 / \|y_T\|_F^2$ over positions
+  $t \ge 16$ using `sprout.optim`'s `NorMuonH` (Hyperball on $W_q, W_k, B_h$) + `NAdam` (`q_gain >= 1e-4`, `q_sink`,
+  optional `q_bias`) under `WSDSchedule` (2% warmup, `1/sqrt(t)` decay past 75% of `--ref-steps`, 25% `1 - sqrt(u)`
+  cooldown). `freeze()` folds both Q and K pinning statistics into `(q_proj, q_bias_frozen)` and
+  `(k_proj, k_bias_frozen)` for zero runtime pinning overhead.
 
-- **Privileged, decoupled Q and K dictionaries:** placing `SiLU` before $B_h$ on both sides removes $GL(d)$ rotational
-  freedom from both `W_q` and `W_k`, while $B_h$ decouples query neurons $u_h$ from key neurons $v_g$ so any query
-  neuron can attract ($B_{h,ab} > 0$) or repel ($B_{h,ab} < 0$) any key neuron — and under GQA, all query heads in a
-  group share one key dictionary $v_g$ while keeping independent query dictionaries $u_h$ and routing tables $B_h$.
-- **Separate Q-ICA and K-ICA initialization:** Stage 1 fits `logcosh` FastICA independently on each query head's
-  post-norm queries $(W_Q, W_Q^{-1}, \mu_Q, \tau_Q, s_Q)$ and each KV head's post-norm keys $(W_K, W_K^{-1}, \mu_K,
-  \tau_K, s_K)$, with exact invertible nullspace completion when rank-deficient and skew orientation so heavy tails sit
-  on SiLU's pass side. Absorbing them into $W_q$, $W_k$, $B_h \propto \operatorname{diag}(s_Q\tau_Q) W_Q^{-\top}
-  W_K^{-1} \operatorname{diag}(s_K\tau_K)$ (rescaled to Frobenius radius $\sqrt{d}$), and
-  $b_{\text{sink},h} \propto \mu_Q^\top W_K^{-1} \operatorname{diag}(s_K\tau_K)$ preserves exact teacher linear logits
-  at step 0.
-- **Both Q and K pinning + `b_sink`:** pinning keys blocks softmax's key shift-invariance escape; pinning queries blocks
-  the rank-1 left-nullspace shift escape ($c^\top B_h = 0$) where unpinned queries drift positive and linearize; and
-  $b_{\text{sink},h}$ carries the non-gauge query mean $\mu_Q$ (such as document-start sink preferences) so pinned
-  query neurons stay 50%-sparse without twin-key duplication or negative-lobe workarounds.
-- **Zero-overhead frozen inference:** `freeze()` folds both `(pin_mean, pin_var)` and `(q_pin_mean, q_pin_var)` directly
-  into `(k_proj, k_bias_frozen)` and `(q_proj, q_bias_frozen)`, matching pinned distillation to 4 decimal places with
-  no runtime pinning ops, no RoPE, and unchanged KV-cache shapes.
+### bGDN retrofit (`analysis/bgdn_retrofit`)
 
-## Results at a glance
+`BilinearGDNWrapper` wraps each pretrained GDN layer to split depthwise causal convolutions into trainable
+`q_conv_w`/`k_conv_w` and strictly frozen `v_conv_w`, apply explicit FP32 L2 normalization on Q and K outside the
+delta-rule recurrence, and route queries through per-head Hyperball matrices initialized at identity:
 
-Validated on `allenai/olmicro-810m-base` (natively NoPE, `G = 2`, `d = 128`) and `Qwen/Qwen3.5-2B` (partial RoPE → NoPE,
-`G = 4`, `d = 256`), gating 100% of every target attention layer's Q and K channels (`64` held-out DCLM docs e2e, `32`
-per-layer teacher-forced; full experimental progression and ablations in [docs/findings.md](docs/findings.md)):
+```text
+q_h = l2norm(silu(conv1d_q(W_{q,h} x)))
+k_h = l2norm(silu(conv1d_k(W_{k,h} x)))
+q̃_h = q_h B_h                              # B_h initialized to I on Hyperball sphere ||B_h||_F = sqrt(d)
+```
 
-| model | steps (tokens) | untrained KL (Δloss) | frozen KL (Δloss) | rel MSE | gap closed | q / k rate | q / k kurt | q / k PR | twins | cards |
-|---|---:|---:|---:|---:|---:|---|---|---|---|---|
-| **Olmicro-810M-base** *(3 attn layers)* | 4k (32.8M) | .120 (+.114) | **.0051 (+.0036)** | **.0043** | **96%** | **.49 / .48** | **3.97 / 4.61** | **18 / 17** | **0/24** | [cards](data/summary/cards_olmicro-810m-base_btga_s4000.md) |
-| **Qwen3.5-2B** *(6 attn layers)* | 2k (16.4M) | .256 (+.235) | **.0148 (+.0097)** | **.0383** | **94%** | **.49 / .48** | **4.48 / 5.02** | **28 / 30** | **0/12** | [cards](data/summary/cards_qwen3.5-2b_btga_s2000.md) |
+Trained end-to-end on chunked next-token CE loss (`sprout.optim.NorMuonH` + `NAdam`, `WSDSchedule`), while keeping `V`,
+`v_conv_w`, decay/step-size projections (`a_proj`, `b_proj`, `A_log`, `dt_bias`), output gate (`g_proj`, `o_norm`,
+`o_proj`), and all non-GDN parameters strictly frozen.
 
-> **Practical takeaway (see [docs/findings.md §18](docs/findings.md#18-preserving-rope-on-partial-rope-models-qk_ica_split-vs-rope-btga)):**
-> For **interpreting and cataloging an existing pretrained model** without modifying its weights, unretrofitted
-> rotary/free block-split Stage 1 QK-ICA (`qk_ica_split`, reducing to full-head QK-ICA on NoPE models) is the main
-> recommended technique (`0.0000` KL, seconds–minutes to fit, sparser lower-rank static content routing $B_{h,\text{free}}$,
-> and matched blind legibility on Qwen3.5-2B's 192 free dims). Use bTGA retrofitting (or `btga_rope_split` on
-> partial-RoPE models, `0.0111` e2e KL / `+0.0059` Δloss) when you specifically need a one-sided, 50%-sparse, gated
-> QK architecture for causal interventions or NoPE mid/late-layer gains.
-
-## Pipeline
-
-Every run executes one four-stage pipeline (`tga-retrofit`, or `python -m tga_retrofit`):
-
-1. **Cache (`tga-retrofit cache`)** — one batched BF16 forward pass of the frozen base decoder stack (skipping
-   `lm_head`) writes each target attention layer's residual inputs `x` (memmapped binary files), shared RoPE tables,
-   and extracted teacher Q/K and frozen V/gate/O weights to `data/cache/<model>_T<seq_len>/`.
-2. **ICA rotate (`tga-retrofit ica`)** — fits full-head live-subspace `logcosh` FastICA on post-norm keys per KV head
-   (`data/ica/<model>_T<seq_len>.pt`) and on post-norm queries per query head (`data/ica/<model>_T<seq_len>_q.pt`).
-3. **Distill (`tga-retrofit distill`)** — absorbs Q-ICA and K-ICA into `(W_q, W_k, B_h, q_sink)`, removes RoPE,
-   calibrates pinning stats and per-head `(q_gain, q_sink)` scale, and trains each attention layer locally on
-   **gated-output relative MSE** (`‖o_proj(G_T ⊙ (A_S V)) − o_proj(G_T ⊙ (A_T V))‖² / ‖y_T‖²`, positions `t >= 16`,
-   keeping `V`, output gate `G_T`, and `o_proj` strictly frozen) with packed-bucket `NorMuonH` (Hyperball retraction
-   on `W_q`, `W_k`, `B_h`) + `NAdam` (`q_gain >= 1e-4`, `q_sink`, optional `q_bias`) at `lr = 0.03`, `B = 16`, under the
-   WSD+`rsqrt` schedule (2% linear warmup and `1/sqrt(t)` decay past 75% of `--ref-steps`, plus 25% `1 - sqrt(u)`
-   cooldown to 0), then exports `freeze()` weights.
-4. **Interpret (`tga-retrofit interpret`)** — runs the frozen retrofitted model on held-out text to collect unit firing
-   rates, work shares, top key contexts, each key unit's top driving query neuron via `B_h`, and top attention events
-   (`⟦query⟧ → ⟪key⟫`), then reads key and query rows through `neuron-lens`'s S-lens and R-lens in the residual's
-   metric (`reads.parquet` and `cards.md`).
-
-## CUDA performance (RTX 4090 & H100)
-
-- **Native fused FlashAttention SDPA (`tga_retrofit/distill.py`):** computes teacher and student gated attention outputs
-  directly through PyTorch's fused causal SDPA (`enable_gqa=True`) without materializing `[B, H, T, T]` logits or
-  probabilities in HBM; `q̃_h = u_h B_h + q_sink` feeds straight into SDPA.
-- **Automatic VRAM-resident layer grouping:** holds training layer caches directly in VRAM (all layers at once on
-  H100 80 GB, greedy VRAM-resident groups on 4090 24 GB) with zero PCIe transfer during training, falling back to
-  double-buffered pinned host streaming for oversized caches.
-- **Batched CUDA FastICA & compiled `NorMuonH`/`NAdam`:** runs Stage 1 Q-ICA and K-ICA with batched IEEE FP32
-  projections, exact FP64 orthogonalization, and active-head compaction, and compiles static-shape in-place `NorMuonH`
-  (packing `q_proj`, `k_proj`, and all `B_h` matrices by shape) + batched `NAdam` with fused `q_gain >= 1e-4` clamping.
-- **Measured RTX 4090 throughput (`B = 16, T = 512`):** `26.6 ms/step` on Olmicro-810M (`106s` for 4k steps) and
-  `103.2 ms/step` on Qwen3.5-2B (`206s` for 2k steps).
+---
 
 ## Quickstart
 
-Requires Python 3.12+, PyTorch with CUDA + Triton (or MPS/CPU fallback), and a sibling checkout of
-[neuron-lens](https://github.com/stdlogits/neuron-lens) (`../neuron-lens`) with its activation corpus
-(`data/corpus/act-dclm.jsonl`):
+Requires Python 3.12+, PyTorch (CUDA + Triton recommended; MPS/CPU supported), `stdlogits/core` packages
+(`sprout-lm>=1.0.1`, `rslens>=1.0.1`, `relp-lm>=1.0.1`), and a sibling checkout of
+[`neuron-lens`](https://github.com/stdlogits/neuron-lens) with its activation corpora (`act-dclm.jsonl`,
+`act-code.jsonl`):
 
 ```bash
 uv pip install -e ../neuron-lens -e .
 ```
 
-Run all four stages end to end:
+### 1. Canonical bTGA pipeline (gated-output relative MSE)
+
+Run all four stages (`cache → ica → distill → interpret`) end to end:
 
 ```bash
 tga-retrofit pipeline --model allenai/olmicro-810m-base --steps 4000 --ref-steps 2000
 ```
 
-Or stage by stage (reusing the cached layer inputs and Q/K ICA bases):
+Or run stage by stage (reusing cached layer inputs and Q/K ICA bases):
 
 ```bash
 tga-retrofit cache     --model allenai/olmicro-810m-base --n-calib 128 --n-train 4096
@@ -126,32 +171,82 @@ Audit routing geometry and generate top routing edge cards:
 python analysis/btga/analyze.py --model allenai/olmicro-810m-base --runs btga_s4000 --card-runs btga_s4000
 ```
 
+Run partial-RoPE block-split ICA (`qk_ica_split`) and RoPE-preserving bTGA (`btga_rope_split`) on `Qwen/Qwen3.5-2B`:
+
+```bash
+python -m analysis.btga_rope.fit_split_ica
+python -m analysis.btga_rope.train_eval --variants rope_split --steps 2000
+```
+
 Compare learned key units across two checkpoints:
 
 ```bash
 tga-retrofit align runs/<model>/<run_a>/checkpoint.pt runs/<model>/<run_b>/checkpoint.pt
 ```
 
-## Layout
+### 2. bGDN retrofit suite (`Olmicro-810M-base`)
 
-- `tga_retrofit/adapter.py`: model-general attention adapter built on `neuron_lens.anatomy`, `arch`, and `rules`
-  (Qwen3.5, Qwen3, OLMo 3, Olmo Hybrid, Olmicro, Gemma 4, GPT-NeoX/Pythia).
-- `tga_retrofit/cache.py`: single-pass BF16 memmapped teacher layer-input cache (`TeacherCache`, skipping `lm_head`)
-  with GPU preloading and double-buffered pinned host streaming.
-- `tga_retrofit/ica.py`: live-subspace `logcosh` FastICA for keys and queries (batched CUDA IEEE-FP32/FP64 with
-  active-head compaction) and exact invertible nullspace completion.
-- `tga_retrofit/tga.py`: canonical bTGA layer (`TGALayer`), separate Q+K ICA absorption into `(W_q, W_k, B_h, q_sink)`,
-  calibration, and zero-overhead `freeze()` export.
-- `tga_retrofit/optim.py`: static-shape compiled `NorMuonH` (Hyperball on `W_q`, `W_k`, `B_h`) + batched `NAdam`
-  (`q_gain >= 1e-4`, `q_sink`, optional `q_bias`) and WSD+`rsqrt` schedule.
-- `tga_retrofit/distill.py`: VRAM-grouped local gated-output relative MSE distillation via fused SDPA, per-layer
-  evaluation, and vocab-chunked end-to-end evaluation.
-- `tga_retrofit/interpret.py`: Stage 4 activation/event collector, S/R-lens weight readout for key units and their
-  primary driving query neurons, unit cards, and run alignment.
-- `tga_retrofit/cli.py`: `tga-retrofit` CLI entry point.
-- `analysis/btga/analyze.py`: bTGA gate/escape audit, `B_h` geometry diagnostics, and routing edge cards.
-- `data/summary/`: tracked canonical ICA summaries, distillation reports, bTGA audits, and edge cards.
-- `tests/`: Q+K ICA absorption, Q/K pinning, Hyperball optimizer, freeze roundtrip, and gated-output MSE tests (`pytest`).
+Tokenize held-out DCLM, training DCLM, and OOD Code splits, run the matched 4-arm uptraining suite (`500` steps ×
+`B = 32`), and run the mechanistic `B_h` decomposition + off-diagonal edge-card audit:
+
+```bash
+python -m analysis.bgdn_retrofit.prepare_data
+python -m analysis.bgdn_retrofit.run_suite --steps 500 --batch-size 32
+python -m analysis.bgdn_retrofit.audit \
+  --ckpts base bgdn_b_only_s500=runs/olmicro-810m-base/bgdn/bgdn_b_only_s500/checkpoint.pt \
+  --out-json runs/olmicro-810m-base/bgdn/audit.json \
+  --cards-out runs/olmicro-810m-base/bgdn/cards/cards_bgdn_b_only_s500.md \
+  --cards-run bgdn_b_only_s500
+```
+
+---
+
+## Runtime & CUDA performance
+
+- **Fused SDPA for gated-output MSE (`tga_retrofit/distill.py`):** computes teacher and student gated attention outputs
+  through PyTorch's native fused causal SDPA (`enable_gqa=True`) with zero `[B, H, T, T]` logit or probability
+  allocations in HBM during training.
+- **VRAM-resident layer grouping:** preloads training layer caches directly into VRAM (all layers at once on H100
+  80 GB, balanced VRAM-resident groups on RTX 4090 24 GB) with zero PCIe transfer during training, falling back to
+  double-buffered pinned host streaming for oversized caches.
+- **Shared compiled primitives (`stdlogits/core`):** Stage 1 Q/K FastICA runs via `rslens.ica.fastica_batched` (IEEE
+  FP32 projections with TF32 disabled, exact FP64 polar decorrelation, active-head compaction); distillation and bGDN
+  uptraining use compiled FP32-master `sprout.optim.NorMuonH` + `NAdam`, `sprout.gdn_ops.gdn_recurrence` (Flash Linear
+  Attention when available), and `rslens.kl` vocab-chunked FP32 evaluation.
+- **Measured RTX 4090 bTGA throughput (`B = 16, T = 512`):** `26.6 ms/step` on `Olmicro-810M-base` (`106s` for 4k
+  steps) and `103.2 ms/step` on `Qwen3.5-2B` (`206s` for 2k steps).
+
+---
+
+## Repository layout
+
+- `tga_retrofit/` — canonical four-stage gated-output MSE bTGA package:
+  - `adapter.py`: model-general attention adapter built on `relp` and `neuron_lens` (Qwen3.5, Qwen3, OLMo 3, Olmo
+    Hybrid, Olmicro, Gemma 4, GPT-NeoX/Pythia).
+  - `cache.py`: single-pass BF16 memmapped teacher layer-input cache (`TeacherCache`, skipping `lm_head`) with VRAM
+    preloading and double-buffered pinned host prefetching.
+  - `ica.py`: Stage 1 full-head live-subspace K-ICA and Q-ICA IO/adapter delegating to `rslens.ica`.
+  - `tga.py`: canonical NoPE `TGALayer`, separate Q+K ICA absorption into `(W_q, W_k, B_h, q_sink)`, init calibration,
+    and zero-overhead `freeze()` export.
+  - `distill.py`: VRAM-grouped local gated-output relative MSE distillation via fused SDPA, per-layer evaluation, and
+    `rslens.kl` chunked end-to-end evaluation.
+  - `interpret.py`: Stage 4 activation/event collection, `neuron_lens` S/R-lens weight readout for key units and
+    primary driving query neurons, unit cards, and checkpoint alignment.
+  - `cli.py`, `paths.py`: `tga-retrofit` CLI entry point and path layout.
+- `analysis/` — companion experiment and audit suites:
+  - `bgdn_retrofit/`: bGDN (`BilinearGDNWrapper`) data prep, LR screen, matched LM uptraining suite, and surgical
+    `B_h` decomposition + edge-card audit (`prepare_data.py`, `screen.py`, `run_suite.py`, `train.py`, `audit.py`).
+  - `btga/analyze.py`: bTGA gate/escape audit, `B_h` geometry diagnostics, and routing edge cards.
+  - `btga_rope/`: block-split rotary/free QK-ICA (`fit_split_ica.py`), RoPE-preserving bTGA (`rope_btga.py`,
+    `train_eval.py`), and 4-way blind legibility evaluation (`blind_rope.py`).
+  - `blind_btga_vs_ica/`: 132-card leak-free blind legibility evaluation comparing gated-output bTGA vs. Stage 1 QK-ICA.
+  - `gated_distill/`: output-gate unfreezing and `q_sink` ablations for gated-output relative MSE.
+  - `goodfire_h2h/`: head-to-head circuit comparison against 2× ReLU Q/K dictionaries.
+- `docs/findings.md` — current-only technical findings report for the gated-output bTGA and bGDN retrofit studies.
+- `data/summary/` — tracked compact summaries, audits, and edge cards (caches, ICA tensors, and checkpoints are
+  untracked).
+- `tests/` — CPU unit tests for Q+K ICA absorption, Q/K pinning, `freeze()` roundtrip, gated-output MSE convergence,
+  `sprout.optim` contracts, and `TeacherAttention` accuracy (`pytest`).
 
 ## Credits
 
