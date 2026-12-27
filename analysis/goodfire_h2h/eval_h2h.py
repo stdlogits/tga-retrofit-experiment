@@ -16,22 +16,25 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+from goodfire_layer import GoodfireQKLayer
 from scipy.optimize import linear_sum_assignment
 from torch import Tensor
 
-from tga_retrofit.adapter import AttnSpec, TeacherAttention, apply_rope, causal_mask, configure_cuda, default_device
+from tga_retrofit.adapter import (
+    AttnSpec,
+    TeacherAttention,
+    causal_mask,
+    configure_cuda,
+    default_device,
+)
 from tga_retrofit.cache import TeacherCache
 from tga_retrofit.distill import kl_rows
 from tga_retrofit.paths import SUMMARY, cache_dir, model_stem, run_dir
 from tga_retrofit.tga import TGALayer
-
-from goodfire_layer import GoodfireQKLayer
 
 
 def load_student_checkpoint(ckpt_path: Path, device: torch.device):
@@ -302,8 +305,7 @@ def _eval_circuit_metrics_inner(
 
                 pair_sum = C.sum().item()
                 recon_err = abs((pair_sum + sink_term) - delta_l)
-                if recon_err > max_recon_err:
-                    max_recon_err = recon_err
+                max_recon_err = max(max_recon_err, recon_err)
 
                 # Goodfire metrics on this link
                 # Pair share: fraction of centered score carried by neuron pairs
@@ -427,8 +429,8 @@ def eval_two_seed_stability(
     device: torch.device,
 ) -> dict:
     """Compute Goodfire 2-seed stability: Hungarian 1-to-1 matched held-out Pearson r > 0.7 (Q/K)."""
-    kind_a, cfg_a, specs_a, st_a = load_student_checkpoint(ckpt_a, device)
-    kind_b, cfg_b, specs_b, st_b = load_student_checkpoint(ckpt_b, device)
+    kind_a, cfg_a, _specs_a, st_a = load_student_checkpoint(ckpt_a, device)
+    kind_b, cfg_b, _specs_b, st_b = load_student_checkpoint(ckpt_b, device)
     assert kind_a == kind_b
     eval_idx = cache.eval_indices[:n_docs]
     skip = cache.skip
@@ -513,11 +515,14 @@ def generate_goodfire_cards(
     device: torch.device,
 ) -> str:
     """Generate by-eye S/R-lens cards for Goodfire's top credit-carrying (q_a, k_b) pairs."""
-    from neuron_lens import anatomy, arch, metric, mlp_neurons
-    from neuron_lens.readout import layer_reads, s_tops
+    from neuron_lens.estimator import metric
+    from neuron_lens.models import anatomy, arch
+    from neuron_lens.units import mlp as mlp_neurons
+    from neuron_lens.units.readout import layer_reads, s_tops
+    from neuron_lens.units.readout import load as load_readout_tables
     from transformers import AutoTokenizer
 
-    from tga_retrofit.interpret import _readout_tables, _scale_input_rows
+    from tga_retrofit.interpret import _scale_input_rows
 
     kind, ckpt, specs, students = load_student_checkpoint(ckpt_path, device)
     assert kind == "goodfire_qk"
@@ -537,7 +542,7 @@ def generate_goodfire_cards(
         post = tok.decode(ids[pos + 1 : hi]).replace("\n", "⏎")
         return f"{pre}{mark[0]}{mid}{mark[1]}{post}"
 
-    keep, unembed, gamma, emb = _readout_tables(model_id, device)
+    keep, unembed, gamma, emb = load_readout_tables(model_id, device)
     r_fit, s_fit = arch.fits(model_id)
     J_out = arch.lens(model_id, "R_out", r_fit)
     K_out = arch.lens(model_id, "S_out", s_fit)
@@ -573,7 +578,13 @@ def generate_goodfire_cards(
         K_in = K_out[l - 1].to(device) if has_prev else None
         G_mat = metric.read_metric(model_id, J_in, s2) if has_prev else None
 
-        def _read_side(cov: Tensor) -> tuple[Tensor, Tensor]:
+        def _read_side(
+            cov: Tensor,
+            *,
+            K_in=K_in,
+            G_mat=G_mat,
+            J_in=J_in,
+        ) -> tuple[Tensor, Tensor]:
             cs = cov @ K_in if K_in is not None else cov
             cs_u = cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30)
             st_res = s_tops(cs_u, emb, (1,), top_k_tokens)
@@ -624,7 +635,6 @@ def generate_goodfire_cards(
 
         ZQ = torch.cat(zq_all, dim=0)  # [D, T', H, M]
         ZK = torch.cat(zk_all, dim=0)  # [D, T', KV, M]
-        A_all = torch.cat(a_all, dim=0)
         tot_w = pair_work.sum().item()
         top_vals, top_idx = pair_work.reshape(-1).topk(min(top_pairs_per_layer, pair_work.numel()))
 

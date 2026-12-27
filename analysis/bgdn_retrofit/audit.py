@@ -4,43 +4,31 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from sprout.diagnostics import (
+    bilinear_matrix_stats,
+    excess_kurtosis,
+    participation_ratio,
+    pos_energy_frac,
+    random_orthogonal,
+)
 from torch import Tensor
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from tga_retrofit.adapter import configure_cuda, default_device, default_dtype
 
-from .bgdn import BilinearGDNWrapper, QK_NORM_EPS, extract_bgdn_state, install_bgdn, l2norm, load_bgdn_state
+from .bgdn import BilinearGDNWrapper, extract_bgdn_state, install_bgdn, load_bgdn_state
 from .train import eval_ce_and_kl
 
 
-def _kurtosis(x: Tensor) -> Tensor:
-    """Excess kurtosis along dim 0 for ``x`` ``[N, ...]``."""
-    xf = x.float()
-    xc = xf - xf.mean(dim=0, keepdim=True)
-    v = xc.pow(2).mean(dim=0).clamp_min(1e-12)
-    return xc.pow(4).mean(dim=0) / v.pow(2) - 3.0
-
-
-def _pr_l2(x: Tensor, dim: int = -1) -> Tensor:
-    """L2 participation ratio ``(sum x^2)^2 / sum x^4`` along ``dim``."""
-    x2 = x.float().pow(2)
-    num = x2.sum(dim=dim).pow(2)
-    den = x2.pow(2).sum(dim=dim).clamp_min(1e-12)
-    return num / den
-
-
-def _haar_orth_mats(n_heads: int, dim: int, seed: int, device: torch.device) -> Tensor:
-    g = torch.Generator(device="cpu").manual_seed(seed)
-    a = torch.randn(n_heads, dim, dim, generator=g, dtype=torch.float32)
-    q, r = torch.linalg.qr(a)
-    d = torch.sign(torch.diagonal(r, dim1=-2, dim2=-1))
-    d = torch.where(d == 0, torch.ones_like(d), d)
-    return (q * d.unsqueeze(-2)).to(device)
+def _nan_quantile(x: Tensor, q: float) -> float:
+    valid = x[~torch.isnan(x)]
+    if valid.numel() == 0:
+        return float("nan")
+    return float(torch.quantile(valid, q).item())
 
 
 @torch.inference_mode()
@@ -132,31 +120,37 @@ def audit_one(
         qr = torch.cat(buf[l]["q_routed"], dim=0)
         captured_out[l] = {"q_norm": qn, "k_norm": kn, "q_routed": qr}
 
-        N_doc, Tp, H, K = qn.shape
+        _N_doc, _Tp, H, K = qn.shape
         # Move one layer at a time to GPU for fast stats
         q_g = qn.reshape(-1, H, K).to(device=device, dtype=torch.float32)
         k_g = kn.reshape(-1, H, K).to(device=device, dtype=torch.float32)
         qr_g = qr.reshape(-1, H, K).to(device=device, dtype=torch.float32)
 
-        q_kurt = _kurtosis(q_g)  # [H, K]
-        k_kurt = _kurtosis(k_g)
-        qr_kurt = _kurtosis(qr_g)
+        q_kurt = excess_kurtosis(q_g, dim=0)  # [H, K]
+        k_kurt = excess_kurtosis(k_g, dim=0)
+        qr_kurt = excess_kurtosis(qr_g, dim=0)
 
         # Random orthogonal rotation control (fixed seed per layer)
-        R = _haar_orth_mats(H, K, seed=1000 + l, device=device)
+        R = random_orthogonal(
+            K,
+            generator=torch.Generator(device="cpu").manual_seed(1000 + l),
+            dtype=torch.float32,
+            device=device,
+            batch_shape=(H,),
+        )
         q_rot = torch.einsum("nhd,hde->nhe", q_g, R)
         k_rot = torch.einsum("nhd,hde->nhe", k_g, R)
-        q_rot_kurt = _kurtosis(q_rot)
-        k_rot_kurt = _kurtosis(k_rot)
+        q_rot_kurt = excess_kurtosis(q_rot, dim=0)
+        k_rot_kurt = excess_kurtosis(k_rot, dim=0)
 
         q_pos_rate = (q_g > 0).float().mean().item()
         k_pos_rate = (k_g > 0).float().mean().item()
-        q_pos_e = (q_g.clamp_min(0).pow(2).sum() / q_g.pow(2).sum().clamp_min(1e-12)).item()
-        k_pos_e = (k_g.clamp_min(0).pow(2).sum() / k_g.pow(2).sum().clamp_min(1e-12)).item()
+        q_pos_e = pos_energy_frac(q_g).item()
+        k_pos_e = pos_energy_frac(k_g).item()
 
-        q_pr = _pr_l2(q_g, dim=-1).mean().item()
-        k_pr = _pr_l2(k_g, dim=-1).mean().item()
-        qr_pr = _pr_l2(qr_g, dim=-1).mean().item()
+        q_pr = participation_ratio(q_g, dim=-1, order="l2").mean().item()
+        k_pr = participation_ratio(k_g, dim=-1, order="l2").mean().item()
+        qr_pr = participation_ratio(qr_g, dim=-1, order="l2").mean().item()
         qr_norm_ratio = (qr_g.norm(dim=-1) / q_g.norm(dim=-1).clamp_min(1e-12)).mean().item()
 
         # Channel-wise cosine between q_norm and k_norm across tokens (at same t, and t vs t-1)
@@ -182,13 +176,13 @@ def audit_one(
         rel_dwk = ((wk - wk0).norm() / wk0.norm().clamp_min(1e-12)).item()
 
         lm_entry: dict[str, float] = {
-            "q_kurt_med": q_kurt.median().item(),
-            "q_kurt_p90": q_kurt.quantile(0.9).item(),
-            "q_rot_kurt_med": q_rot_kurt.median().item(),
-            "k_kurt_med": k_kurt.median().item(),
-            "k_kurt_p90": k_kurt.quantile(0.9).item(),
-            "k_rot_kurt_med": k_rot_kurt.median().item(),
-            "qr_kurt_med": qr_kurt.median().item(),
+            "q_kurt_med": _nan_quantile(q_kurt, 0.5),
+            "q_kurt_p90": _nan_quantile(q_kurt, 0.9),
+            "q_rot_kurt_med": _nan_quantile(q_rot_kurt, 0.5),
+            "k_kurt_med": _nan_quantile(k_kurt, 0.5),
+            "k_kurt_p90": _nan_quantile(k_kurt, 0.9),
+            "k_rot_kurt_med": _nan_quantile(k_rot_kurt, 0.5),
+            "qr_kurt_med": _nan_quantile(qr_kurt, 0.5),
             "q_pos_rate": q_pos_rate,
             "k_pos_rate": k_pos_rate,
             "q_pos_E": q_pos_e,
@@ -209,18 +203,11 @@ def audit_one(
         B_stack = w.stacked_bilinear()
         if B_stack is not None:
             Bf = B_stack.detach().float().to(device)
+            bstats = bilinear_matrix_stats(Bf)
             eye = torch.eye(K, device=device, dtype=torch.float32)
-            norm_b = Bf.norm(dim=(-2, -1)).clamp_min(1e-12)
             diag = Bf.diagonal(dim1=-2, dim2=-1)
-            cos_bi = (diag.sum(dim=-1) / (norm_b * math.sqrt(K))).mean().item()
-            diag_e = (diag.square().sum(dim=-1) / norm_b.square()).mean().item()
             off = Bf * (1.0 - eye)
             off_max = off.abs().max().item()
-            neg_e = (Bf.clamp_max(0).square().sum(dim=(-2, -1)) / norm_b.square()).mean().item()
-            row_pr = _pr_l2(Bf, dim=-1).mean().item()
-            col_pr = _pr_l2(Bf, dim=-2).mean().item()
-            sv = torch.linalg.svdvals(Bf)
-            sv_pr = _pr_l2(sv, dim=-1).mean().item()
 
             # Escape diagnostic: does B_h kill E[q_norm]?
             mean_q = q_g.mean(dim=0)  # [H, K]
@@ -239,19 +226,19 @@ def audit_one(
 
             lm_entry.update(
                 {
-                    "cos_B_I": cos_bi,
-                    "diag_E": diag_e,
-                    "off_E": 1.0 - diag_e,
+                    "cos_B_I": bstats["cos_to_eye"],
+                    "diag_E": bstats["diag_E"],
+                    "off_E": bstats["off_diag_frac"],
                     "diag_mean": diag.mean().item(),
                     "diag_std": diag.std().item(),
                     "diag_min": diag.min().item(),
                     "diag_max": diag.max().item(),
                     "off_rms": off.square().sum().div(H * K * (K - 1)).sqrt().item(),
                     "off_max": off_max,
-                    "neg_B_E": neg_e,
-                    "row_PR": row_pr,
-                    "col_PR": col_pr,
-                    "sv_PR": sv_pr,
+                    "neg_B_E": bstats["neg_E"],
+                    "row_PR": bstats["row_pr"],
+                    "col_PR": bstats["col_pr"],
+                    "sv_PR": bstats["sv_pr"],
                     "mean_u_surv": mean_u_surv,
                     "diag_work": diag_w.item(),
                     "neg_B_work": neg_w.item(),
@@ -400,8 +387,8 @@ def build_edge_cards(
                 w_val = ew[h, a, b].item()
                 q_act = qn[:, :, h, a]
                 k_act = kn[:, :, h, b]
-                q_krt = _kurtosis(q_act.reshape(-1)).item()
-                k_krt = _kurtosis(k_act.reshape(-1)).item()
+                q_krt = excess_kurtosis(q_act.reshape(-1), dim=0).item()
+                k_krt = excess_kurtosis(k_act.reshape(-1), dim=0).item()
                 q_rate = (q_act > 0).float().mean().item()
                 k_rate = (k_act > 0).float().mean().item()
                 cq0 = F.cosine_similarity(wq[h, a], wq0[h, a], dim=0).item()

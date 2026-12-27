@@ -28,6 +28,9 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from rslens.kl import kl_vec, precompute_lse
+from sprout.diagnostics import participation_ratio
+from sprout.optim import NAdam, NorMuonH, WSDSchedule, apply_schedule
 from torch import Tensor
 
 from .adapter import (
@@ -45,9 +48,8 @@ from .cache import (
     PinnedBatchPrefetcher,
     TeacherCache,
 )
-from .optim import build_optimizers, lr_multiplier, resolve_schedule, set_lr_multiplier
 from .paths import SUMMARY, ica_path, model_stem, q_ica_path, run_dir
-from .tga import PIN_MOMENTUM, TGALayer, rms_normalize
+from .tga import PIN_MOMENTUM, Q_GAIN_MIN, TGALayer, rms_normalize
 
 DEFAULT_LR = 3e-2
 DEFAULT_BATCH_SIZE = 16
@@ -56,21 +58,45 @@ DEFAULT_STEPS = 4000
 _MAX_TEACHER_LOGP_BYTES = 6 * 1024 ** 3
 
 
+def build_optimizers(
+    layers: dict[int, torch.nn.Module],
+    *,
+    lr: float = DEFAULT_LR,
+) -> list[torch.optim.Optimizer]:
+    """Build NorMuonH (Hyperball) + NAdam (``q_gain >= Q_GAIN_MIN``) optimizers before BF16 cast."""
+    matrices = []
+    q_gains = []
+    unconstrained = []
+    for l in sorted(layers):
+        mod = layers[l]
+        matrices.extend(mod.matrices())
+        q_gains.append(mod.q_gain)
+        unconstrained.extend(mod.unconstrained_params())
+
+    on_cuda = any(p.is_cuda for p in matrices)
+    opt_m = NorMuonH(
+        [{"params": matrices, "lr": lr, "stable_lr": lr, "rate_name": "normuonh", "hyperball": True}],
+        lr=lr,
+        compile=on_cuda,
+        bf16_ns=on_cuda,
+        momentum_dtype=torch.bfloat16 if on_cuda else torch.float32,
+    )
+    nadam_groups: list[dict[str, object]] = [
+        {"params": q_gains, "lr": lr, "stable_lr": lr, "rate_name": "nadam_q_gain", "min_val": Q_GAIN_MIN}
+    ]
+    if unconstrained:
+        nadam_groups.append(
+            {"params": unconstrained, "lr": lr, "stable_lr": lr, "rate_name": "nadam_bias", "min_val": None}
+        )
+    opt_g = NAdam(nadam_groups, lr=lr, compile=on_cuda)
+    opt_m.materialize()
+    opt_g.materialize()
+    return [opt_m, opt_g]
+
+
 def kl_rows(lp_t: Tensor, lp_s: Tensor) -> Tensor:
     """Row-wise ``KL(p_T || p_S)`` from log-probabilities (last dim)."""
     return (lp_t.exp() * (lp_t - lp_s)).sum(dim=-1)
-
-
-def pr_rows(y: Tensor) -> Tensor:
-    """Participation ratio ``1 / sum(u^4)`` of each unit-normalized row."""
-    u = F.normalize(y.float(), dim=-1)
-    return 1.0 / u.pow(4).sum(dim=-1).clamp_min(1e-30)
-
-
-def pr_abs(w: Tensor) -> Tensor:
-    """L1/L2 participation ratio ``(sum |w|)^2 / sum w^2`` along the last dim."""
-    a = w.float().abs()
-    return a.sum(dim=-1).square() / a.square().sum(dim=-1).clamp_min(1e-30)
 
 
 def tga_work_pr(lp: Tensor, q: Tensor, k: Tensor, scaling: float, skip: int) -> float:
@@ -83,7 +109,7 @@ def tga_work_pr(lp: Tensor, q: Tensor, k: Tensor, scaling: float, skip: int) -> 
     cm = k.cumsum(dim=2) / n
     dk = torch.matmul(A.view(B, KV, G, T, T), k.unsqueeze(2)) - cm.unsqueeze(2)
     w = (q.view(B, KV, G, T, HD) * dk) * scaling
-    return pr_abs(w[:, :, :, skip:]).mean().item()
+    return participation_ratio(w[:, :, :, skip:], dim=-1, order="l1").mean().item()
 
 
 def _teacher_qk_rope_fn(
@@ -403,8 +429,8 @@ def evaluate_local(
             a["q_pass"] += (zq_s[:, skip:] > 0.0).float().mean().item() * bs
             a["zmean"] += zv.mean().item() * bs
             a["zstd"] += zv.std().item() * bs
-            a["q_pr"] += pr_rows(u_s[:, :, skip:]).mean().item() * bs
-            a["key_pr"] += pr_rows(k_s[:, :, skip:]).mean().item() * bs
+            a["q_pr"] += participation_ratio(u_s[:, :, skip:], dim=-1, order="l2").mean().item() * bs
+            a["key_pr"] += participation_ratio(k_s[:, :, skip:], dim=-1, order="l2").mean().item() * bs
             a["work_pr"] += tga_work_pr(lp_s, q_s, k_s, sp.scaling, skip) * bs
             sink_sq = student.q_sink.detach().float().pow(2).sum(dim=-1)
             tot_sq = q_s[:, :, skip:].pow(2).sum(dim=-1).mean(dim=(0, 2)).clamp_min(1e-12)
@@ -463,21 +489,16 @@ def _chunked_vocab_kl_dloss(
     tgt: Tensor,
     chunk_t: int = 64,
 ) -> tuple[float, float]:
-    """Compute exact FP32 mean next-token KL and Δloss in token chunks to cap vocab-sized VRAM."""
-    T = logits_t.shape[1]
-    kl_tot = 0.0
-    dl_tot = 0.0
-    for t0 in range(0, T, chunk_t):
-        t1 = min(T, t0 + chunk_t)
-        lp_t = logits_t[:, t0:t1].float().log_softmax(dim=-1)
-        lp_s = logits_s[:, t0:t1].float().log_softmax(dim=-1)
-        tgt_c = tgt[:, t0:t1]
-        dl_tot += (lp_t.gather(-1, tgt_c) - lp_s.gather(-1, tgt_c)).mean().item() * (t1 - t0)
-        # In-place difference avoids an extra [B, chunk_t, V] allocation
-        p_t = lp_t.exp()
-        lp_t.sub_(lp_s)
-        kl_tot += (p_t.mul_(lp_t)).sum(dim=-1).mean().item() * (t1 - t0)
-    return kl_tot / T, dl_tot / T
+    """Compute exact FP32 mean next-token KL and Δloss via ``rslens.kl`` chunked primitives."""
+    pos_chunk = max(1, logits_t.shape[0] * chunk_t)
+    lse_t = precompute_lse(logits_t, chunk_size=pos_chunk)
+    lse_s = precompute_lse(logits_s, chunk_size=pos_chunk)
+    kl = kl_vec(logits_t, logits_s, ref_lse=lse_t, pos_chunk=pos_chunk).mean().item()
+    dl = (
+        (logits_t.gather(-1, tgt).float() - lse_t)
+        - (logits_s.gather(-1, tgt).float() - lse_s)
+    ).mean().item()
+    return kl, dl
 
 
 @torch.inference_mode()
@@ -560,7 +581,11 @@ def distill(
     configure_cuda(device)
     compute_dtype = default_dtype(device)
     effective_ref = steps if ref_steps is None else ref_steps
-    warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=effective_ref)
+    schedule = WSDSchedule(total_steps=steps, ref_steps=effective_ref)
+    warmup_steps = schedule.warmup_steps
+    flat_step = schedule.flat_step
+    decay_start = schedule.stable_end
+    decay_steps = schedule.cooldown_steps
     name = run_name or f"btga_s{steps}"
     out_dir = run_dir(cache.model_id, name)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -687,8 +712,8 @@ def distill(
                     if step + 1 < steps:
                         prefetcher.submit([cache.n_calib + i for i in local_schedule[step + 1]])
 
-                mult = lr_multiplier(step, steps, ref_steps=effective_ref)
-                set_lr_multiplier(optimizers, mult)
+                mult = schedule.multiplier(step + 1)
+                apply_schedule(optimizers, schedule, step + 1)
 
                 for opt in optimizers:
                     opt.zero_grad(set_to_none=True)

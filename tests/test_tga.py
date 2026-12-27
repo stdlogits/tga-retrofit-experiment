@@ -3,9 +3,8 @@ import math
 import torch
 
 from tga_retrofit.adapter import AttnSpec, TeacherAttention, causal_mask
-from tga_retrofit.distill import _layer_step_gated_mse, tga_work_pr
+from tga_retrofit.distill import _layer_step_gated_mse, build_optimizers, tga_work_pr
 from tga_retrofit.ica import fit_ica_subspace
-from tga_retrofit.optim import build_optimizers
 from tga_retrofit.tga import Q_GAIN_MIN, TGALayer, absorb_qk_ica_weights
 
 

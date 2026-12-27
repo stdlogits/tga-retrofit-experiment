@@ -8,10 +8,10 @@ import time
 from pathlib import Path
 
 import torch
+from sprout.optim import NAdam, NorMuonH, WSDSchedule, apply_schedule
 from transformers import AutoModelForCausalLM
 
 from tga_retrofit.adapter import configure_cuda, default_device, default_dtype
-from tga_retrofit.optim import NAdam, NorMuonH, lr_multiplier, set_lr_multiplier
 
 from .bgdn import bilinear_stats, extract_bgdn_state, install_bgdn, load_bgdn_state
 from .train import _chunked_ce_loss, eval_ce_and_kl, weight_drift_stats
@@ -76,17 +76,28 @@ def train_arm(
     optimizers = []
     muon_groups = []
     if qk_matrices:
-        muon_groups.append({"params": qk_matrices, "lr": lr, "base_lr": lr})
+        muon_groups.append({"params": qk_matrices, "lr": lr, "stable_lr": lr, "rate_name": "normuonh_qk"})
     if b_matrices:
         b_lr = lr * b_lr_mult
-        muon_groups.append({"params": b_matrices, "lr": b_lr, "base_lr": b_lr})
+        muon_groups.append({"params": b_matrices, "lr": b_lr, "stable_lr": b_lr, "rate_name": "normuonh_b"})
+    on_cuda = device.type == "cuda"
     if muon_groups:
-        opt_m = NorMuonH(muon_groups, lr=lr)
+        opt_m = NorMuonH(
+            muon_groups,
+            lr=lr,
+            compile=on_cuda,
+            bf16_ns=on_cuda,
+            momentum_dtype=torch.bfloat16 if on_cuda else torch.float32,
+        )
         opt_m.materialize()
         optimizers.append(opt_m)
     if nadam_params:
         c_lr = lr * conv_lr_mult
-        opt_n = NAdam([{"params": nadam_params, "lr": c_lr, "base_lr": c_lr}], lr=c_lr)
+        opt_n = NAdam(
+            [{"params": nadam_params, "lr": c_lr, "stable_lr": c_lr, "rate_name": "nadam_conv"}],
+            lr=c_lr,
+            compile=on_cuda,
+        )
         opt_n.materialize()
         optimizers.append(opt_n)
 
@@ -110,9 +121,10 @@ def train_arm(
     running_loss = 0.0
     running_n = 0
 
+    schedule = WSDSchedule(total_steps=steps, ref_steps=steps)
     for step in range(steps):
-        mult = lr_multiplier(step, steps, ref_steps=steps)
-        set_lr_multiplier(optimizers, mult)
+        mult = schedule.multiplier(step + 1)
+        apply_schedule(optimizers, schedule, step + 1)
         for opt in optimizers:
             opt.zero_grad(set_to_none=True)
         model.train()

@@ -1,13 +1,9 @@
 import pytest
 import torch
+from rslens.ica import best_cos, fastica_batched, moments
+from sprout.diagnostics import random_orthogonal
 
-from tga_retrofit.ica import (
-    best_cos,
-    fastica_whitened_batch,
-    fit_ica_subspace,
-    moments,
-    random_orthogonal,
-)
+from tga_retrofit.ica import fit_ica_subspace
 
 
 def test_ica_exact_inverse_full_and_rank_deficient():
@@ -17,7 +13,7 @@ def test_ica_exact_inverse_full_and_rank_deficient():
     s_live = s_live - s_live.mean(0)
     s_dead = torch.ones(n, 5) * 3.14
     S = torch.cat([s_live, s_dead], dim=1).double()
-    A_true = random_orthogonal(d, seed=7)
+    A_true = random_orthogonal(d, generator=torch.Generator().manual_seed(7), dtype=torch.float64)
     X = S @ A_true.T
 
     res = fit_ica_subspace(X, seed=0, rank_tol=1e-4)
@@ -42,7 +38,7 @@ def test_cuda_batched_fastica_matches_exact_orthogonality_and_recovery():
     s_live = torch.distributions.Exponential(1.0).sample((n, 27))
     s_live = s_live - s_live.mean(0)
     S = torch.cat([s_live, torch.ones(n, 5) * 2.0], dim=1).double()
-    A_true = random_orthogonal(d, seed=13)
+    A_true = random_orthogonal(d, generator=torch.Generator().manual_seed(13), dtype=torch.float64)
     X = S @ A_true.T
 
     res = fit_ica_subspace(X, seed=0, rank_tol=1e-4, ica_device=dev)
@@ -55,8 +51,10 @@ def test_cuda_batched_fastica_matches_exact_orthogonality_and_recovery():
     # Batched check across 4 simultaneous problems
     Z = torch.randn(4, 2048, 16, device=dev, dtype=torch.float32)
     Z = Z - Z.mean(dim=1, keepdim=True)
-    R_b, iters = fastica_whitened_batch(Z, [0, 1, 2, 3], max_iter=100)
+    solved = fastica_batched([Z[i] for i in range(4)], [0, 1, 2, 3], max_iter=100)
+    R_b = torch.stack([r for r, _ in solved], dim=0)
+    iters = [it for _, it in solved]
     assert R_b.shape == (4, 16, 16)
-    orth_err = (R_b @ R_b.mT - torch.eye(16, device=dev, dtype=torch.float64)).abs().max().item()
+    orth_err = (R_b @ R_b.mT - torch.eye(16, dtype=torch.float64)).abs().max().item()
     assert orth_err < 1e-11
     assert len(iters) == 4

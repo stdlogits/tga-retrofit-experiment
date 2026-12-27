@@ -6,10 +6,11 @@ import time
 from pathlib import Path
 
 import torch
+from rslens.ica import best_cos, fastica_batched, moments, whiten_pca
 
 from tga_retrofit.adapter import TeacherAttention, default_device
 from tga_retrofit.cache import TeacherCache
-from tga_retrofit.ica import best_cos, fit_ica_subspace, moments
+from tga_retrofit.ica import basis_from_pca
 from tga_retrofit.paths import cache_dir, model_stem
 
 
@@ -58,19 +59,30 @@ def fit_split_qk_ica(
         del ta, xe, xo
 
         for side, te, to, n_heads in (("k", ke, ko, sp.kv_heads), ("q", qe, qo, sp.q_heads)):
+            side_off = 0 if side == "k" else 1
             for block, sl in (("rot", slice(0, rot)), ("free", slice(rot, hd))):
+                block_off = 0 if block == "rot" else 1
+                dim = sl.stop - sl.start
+                xs_ev = [te[:, :, h, sl].reshape(-1, dim) for h in range(n_heads)]
+                xs_od = [to[:, :, h, sl].reshape(-1, dim) for h in range(n_heads)]
+                pcas_ev = [whiten_pca(x, rank_tol=rank_tol, device=device) for x in xs_ev]
+                pcas_od = [whiten_pca(x, rank_tol=rank_tol, device=device) for x in xs_od]
+                seeds_ev = [1000 * l + 100 * side_off + 50 * block_off + h for h in range(n_heads)]
+                seeds_od = [s + 17 for s in seeds_ev]
+                solved = fastica_batched(
+                    [p.Z for p in pcas_ev] + [p.Z for p in pcas_od],
+                    seeds_ev + seeds_od,
+                    max_iter=max_iter,
+                    tol=tol,
+                )
                 for h in range(n_heads):
-                    X_ev = te[:, :, h, sl].reshape(-1, sl.stop - sl.start)
-                    X_od = to[:, :, h, sl].reshape(-1, sl.stop - sl.start)
-                    seed = 1000 * l + 100 * (0 if side == "k" else 1) + 50 * (0 if block == "rot" else 1) + h
-                    res_ev = fit_ica_subspace(
-                        X_ev, rank_tol=rank_tol, seed=seed, max_iter=max_iter, tol=tol, ica_device=device
-                    )
-                    res_od = fit_ica_subspace(
-                        X_od, rank_tol=rank_tol, seed=seed + 17, max_iter=max_iter, tol=tol, ica_device=device
-                    )
+                    Re, it_e = solved[h]
+                    Ro, it_o = solved[n_heads + h]
+                    res_ev = basis_from_pca(xs_ev[h], pcas_ev[h], Re, it_e)
+                    res_od = basis_from_pca(xs_od[h], pcas_od[h], Ro, it_o)
                     bases[side][block][(l, h)] = res_ev
 
+                    X_od = xs_od[h]
                     Y_od = (X_od.double() - res_ev["mu"].double()) @ res_ev["W"].double().T
                     k_nat, _ = moments(X_od)
                     k_ica, s_ica = moments(Y_od)
@@ -80,7 +92,7 @@ def fit_split_qk_ica(
                         {
                             "layer": l,
                             "head": h,
-                            "dim": sl.stop - sl.start,
+                            "dim": dim,
                             "rank": r,
                             "kurt_nat": float(k_nat.median().item()),
                             "kurt_ica": float(k_ica[:r].median().item()),

@@ -27,12 +27,19 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
+from typing import Self
 
 import numpy as np
 import torch
 from torch import Tensor
 
-from .adapter import AttnSpec, ModelAdapter, configure_cuda, default_device, default_dtype
+from .adapter import (
+    AttnSpec,
+    ModelAdapter,
+    configure_cuda,
+    default_device,
+    default_dtype,
+)
 from .paths import cache_dir
 
 # DCLM corpus split defaults:
@@ -123,6 +130,7 @@ class TeacherCache:
             vo = {l: adapter.extract_teacher_vo(l) for l in self.att_layers}
         else:
             import gc
+
             from transformers import AutoModelForCausalLM
 
             log(f"  extracting frozen V/gate/O weights into {vo_path} ...")
@@ -269,7 +277,7 @@ class PinnedBatchPrefetcher:
     def close(self) -> None:
         self._pool.shutdown(wait=True)
 
-    def __enter__(self) -> PinnedBatchPrefetcher:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc) -> None:
@@ -291,7 +299,7 @@ def build_cache(
     log=print,
 ) -> Path:
     """Run the frozen teacher decoder stack once and populate ``data/cache/<model>_T<seq_len>/``."""
-    from neuron_lens.corpus import lens_docs
+    from neuron_lens.data.corpus import lens_docs
     from neuron_lens.paths import CORPUS_DIR
     from transformers import AutoModelForCausalLM, AutoTokenizer
 

@@ -17,16 +17,16 @@ Matches Appendix §§1-4 of "Neuron-Based Attention Might Just Work":
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from rslens.ica import fastica_batched, whiten_pca
 from torch import Tensor, nn
 
-from tga_retrofit.adapter import AttnSpec, TeacherAttention, apply_rope
+from tga_retrofit.adapter import AttnSpec, apply_rope
 from tga_retrofit.cache import TeacherCache
-from tga_retrofit.ica import _finalize_basis, _pca_whiten, fastica_whitened_batch, fit_ica_subspace
+from tga_retrofit.ica import basis_from_pca
 from tga_retrofit.paths import ICA_DIR, model_stem
 
 PIN_MOMENTUM = 0.05
@@ -77,22 +77,11 @@ def fit_or_load_prenorm_k_ica(
             perm = torch.randperm(K_all.shape[0], generator=gen)[:max_samples]
             K_all = K_all[perm]
 
-        if device.type == "cuda":
-            by_rank: dict[int, list[tuple[int, dict]]] = {}
-            for g in range(sp.kv_heads):
-                pca = _pca_whiten(K_all[:, g], 1e-4, device)
-                by_rank.setdefault(int(pca["rank"]), []).append((g, pca))
-            for r, items in by_rank.items():
-                Z_b = torch.stack([it[1]["Z"] for it in items], dim=0)
-                seeds = [seed + l * 100 + it[0] for it in items]
-                Rs, iters = fastica_whitened_batch(Z_b, seeds, max_iter=500, tol=1e-4)
-                for (g, pca), R_g, n_it in zip(items, Rs, iters):
-                    bases_flat[(l, g)] = _finalize_basis(pca, R_g, int(n_it))
-        else:
-            for g in range(sp.kv_heads):
-                bases_flat[(l, g)] = fit_ica_subspace(
-                    K_all[:, g], seed=seed + l * 100 + g, rank_tol=1e-4, max_iter=500, tol=1e-4, ica_device=device
-                )
+        pcas = [whiten_pca(K_all[:, g], rank_tol=1e-4, device=device) for g in range(sp.kv_heads)]
+        seeds = [seed + l * 100 + g for g in range(sp.kv_heads)]
+        solved = fastica_batched([p.Z for p in pcas], seeds, max_iter=500, tol=1e-4)
+        for g, (R_g, n_it) in enumerate(solved):
+            bases_flat[(l, g)] = basis_from_pca(K_all[:, g], pcas[g], R_g, n_it)
 
     torch.save({"model_id": cache.model_id, "seq_len": cache.seq_len, "bases": bases_flat}, path)
     return {
@@ -286,7 +275,7 @@ class GoodfireQKLayer(nn.Module):
         """Initialize K-pinning stats and (optionally) set bq/bk to the (1 - rate_cap) quantile."""
         device = self.bq.device
         x = x_calib.to(device=device, dtype=torch.float32)
-        B, T, D = x.shape
+        B, T, _D = x.shape
 
         # Compute calibration K pre-activations (skipping pos 0 per Appendix §4.1, or skip)
         wk_cat = torch.cat([w.float() for w in self.wk], dim=0)  # [KV*M, D]
@@ -306,8 +295,6 @@ class GoodfireQKLayer(nn.Module):
         k_std_act = (k_valid - km) * torch.rsqrt(kv + self.pin_eps)
 
         wq_cat = torch.cat([w.float() for w in self.wq], dim=0)
-        q_raw = F.linear(x, wq_cat).view(B, T, self.spec.q_heads, self.n_neurons) + self.bq
-        q_valid = q_raw[:, max(1, skip) :].reshape(-1, self.spec.q_heads, self.n_neurons)
 
         if init_quantile_bias and 0.0 < rate_cap < 0.5:
             q_prob = 1.0 - rate_cap

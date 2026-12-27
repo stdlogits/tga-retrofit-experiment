@@ -11,17 +11,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from sprout.optim import NAdam, NorMuonH, WSDSchedule, apply_schedule
 from torch import Tensor
 from transformers import AutoModelForCausalLM
 
 from tga_retrofit.adapter import configure_cuda, default_device, default_dtype
-from tga_retrofit.optim import NAdam, NorMuonH, lr_multiplier, set_lr_multiplier
 
 from .bgdn import (
     BilinearGDNWrapper,
@@ -39,7 +38,7 @@ def _chunked_ce_loss(
     chunk_tokens: int = 1024,
 ) -> Tensor:
     """Exact FP32 next-token cross-entropy without materializing full [B*T, V] FP32 logits."""
-    B, T, D = hidden.shape
+    _B, _T, D = hidden.shape
     h_flat = hidden[:, :-1, :].reshape(-1, D)
     y_flat = targets[:, 1:].reshape(-1).long()
     n_tok = h_flat.shape[0]
@@ -78,7 +77,7 @@ def eval_ce_and_kl(
         ids = docs[start : start + batch_size].to(device=device, dtype=torch.long)
         out = model.model(input_ids=ids, use_cache=False)
         h = out.last_hidden_state  # [B, T, D]
-        B, T, D = h.shape
+        B, T, _D = h.shape
         # Chunk over T to stay well under VRAM limit even for large vocab.
         batch_lp_chunks = []
         for t0 in range(0, T - 1, 128):
@@ -251,22 +250,29 @@ def run_experiment(args: argparse.Namespace) -> dict:
     muon_groups = []
     nadam_groups = []
     if qk_matrices:
-        muon_groups.append({"params": qk_matrices, "lr": args.lr, "base_lr": args.lr})
+        muon_groups.append({"params": qk_matrices, "lr": args.lr, "stable_lr": args.lr, "rate_name": "normuonh_qk"})
     if b_matrices:
         b_lr = args.lr * args.b_lr_mult
         if args.b_optim == "nadam":
-            nadam_groups.append({"params": b_matrices, "lr": b_lr, "base_lr": b_lr})
+            nadam_groups.append({"params": b_matrices, "lr": b_lr, "stable_lr": b_lr, "rate_name": "nadam_b"})
         else:
-            muon_groups.append({"params": b_matrices, "lr": b_lr, "base_lr": b_lr})
+            muon_groups.append({"params": b_matrices, "lr": b_lr, "stable_lr": b_lr, "rate_name": "normuonh_b"})
     if nadam_params:
         c_lr = args.lr * args.conv_lr_mult
-        nadam_groups.append({"params": nadam_params, "lr": c_lr, "base_lr": c_lr})
+        nadam_groups.append({"params": nadam_params, "lr": c_lr, "stable_lr": c_lr, "rate_name": "nadam_conv"})
+    on_cuda = device.type == "cuda"
     if muon_groups:
-        opt_m = NorMuonH(muon_groups, lr=args.lr)
+        opt_m = NorMuonH(
+            muon_groups,
+            lr=args.lr,
+            compile=on_cuda,
+            bf16_ns=on_cuda,
+            momentum_dtype=torch.bfloat16 if on_cuda else torch.float32,
+        )
         opt_m.materialize()
         optimizers.append(opt_m)
     if nadam_groups:
-        opt_n = NAdam(nadam_groups, lr=args.lr)
+        opt_n = NAdam(nadam_groups, lr=args.lr, compile=on_cuda)
         opt_n.materialize()
         optimizers.append(opt_n)
 
@@ -302,9 +308,10 @@ def run_experiment(args: argparse.Namespace) -> dict:
     running_loss = 0.0
     running_n = 0
 
+    schedule = WSDSchedule(total_steps=args.steps, ref_steps=args.ref_steps or args.steps)
     for step in range(args.steps):
-        mult = lr_multiplier(step, args.steps, ref_steps=args.ref_steps)
-        set_lr_multiplier(optimizers, mult)
+        mult = schedule.multiplier(step + 1)
+        apply_schedule(optimizers, schedule, step + 1)
 
         for opt in optimizers:
             opt.zero_grad(set_to_none=True)

@@ -13,18 +13,35 @@ import json
 import random
 from pathlib import Path
 
-import numpy as np
 import torch
+from neuron_lens.estimator import metric
+from neuron_lens.models import anatomy, arch
+from neuron_lens.units import mlp as mlp_neurons
+from neuron_lens.units.readout import layer_reads, s_tops
+from neuron_lens.units.readout import load as load_readout_tables
 from torch import Tensor
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from analysis.blind_btga_vs_ica.blind_test import _fmt_ctx, _load_unseen_docs, _nullcontext
-from analysis.btga_rope.rope_btga import RoPEFullBTGALayer, RoPESplitBTGALayer, patch_rope_students
-from neuron_lens import anatomy, arch, metric, mlp_neurons
-from neuron_lens.readout import layer_reads, s_tops
-from tga_retrofit.adapter import AttnSpec, ModelAdapter, TeacherAttention, causal_mask, default_device, default_dtype
+from analysis.blind_btga_vs_ica.blind_test import (
+    _fmt_ctx,
+    _load_unseen_docs,
+    _nullcontext,
+)
+from analysis.btga_rope.rope_btga import (
+    RoPEFullBTGALayer,
+    RoPESplitBTGALayer,
+    patch_rope_students,
+)
+from tga_retrofit.adapter import (
+    AttnSpec,
+    ModelAdapter,
+    TeacherAttention,
+    causal_mask,
+    default_device,
+    default_dtype,
+)
 from tga_retrofit.cache import TeacherCache
-from tga_retrofit.interpret import _readout_tables, _scale_input_rows
+from tga_retrofit.interpret import _scale_input_rows
 from tga_retrofit.paths import cache_dir, ica_path, model_stem, q_ica_path, run_dir
 
 
@@ -85,8 +102,8 @@ def generate_rope_blind_dataset(
     cache = TeacherCache(cache_dir(model_id, seq_len))
     att_layers = list(cache.att_layers)
 
-    st_full, ckpt_full = _load_rope_students(run_dir(model_id, full_run) / "checkpoint.pt", device)
-    st_split, ckpt_split = _load_rope_students(run_dir(model_id, split_run) / "checkpoint.pt", device)
+    st_full, _ckpt_full = _load_rope_students(run_dir(model_id, full_run) / "checkpoint.pt", device)
+    st_split, _ckpt_split = _load_rope_students(run_dir(model_id, split_run) / "checkpoint.pt", device)
 
     k_ica_full = torch.load(ica_path(model_id, seq_len), map_location="cpu", weights_only=False)["bases"]
     q_ica_full = torch.load(q_ica_path(model_id, seq_len), map_location="cpu", weights_only=False)["bases"]
@@ -108,7 +125,7 @@ def generate_rope_blind_dataset(
     if device.type == "mps":
         torch.mps.empty_cache()
 
-    keep, unembed, gamma, emb = _readout_tables(model_id, device)
+    keep, unembed, gamma, emb = load_readout_tables(model_id, device)
     r_fit, s_fit = arch.fits(model_id)
     J_out = arch.lens(model_id, "R_out", r_fit)
     K_out = arch.lens(model_id, "S_out", s_fit)
@@ -208,7 +225,7 @@ def generate_rope_blind_dataset(
         g1 = None if parts.n1 is None else arch.norm_scale(model_id, lay, parts.n1, device)
         try:
             s2 = metric.s2(model_id, "in", l, device)
-        except Exception:
+        except (OSError, RuntimeError, ValueError, KeyError, FileNotFoundError):
             from huggingface_hub import hf_hub_download
 
             sc_path = hf_hub_download(arch.homes(model_id)[0], f"{arch.stem(model_id)}/scale.pt")
@@ -250,7 +267,20 @@ def generate_rope_blind_dataset(
         u_ev_partner = torch.zeros(n_u, n_docs, T_eff, dtype=torch.int32)
         u_ev_weight = torch.zeros(n_u, n_docs, T_eff, dtype=torch.float32)
 
-        def _record(idxs, u_b, v_b, A_b, b0, b1):
+        def _record(
+            idxs,
+            u_b,
+            v_b,
+            A_b,
+            b0,
+            b1,
+            *,
+            sampled=sampled,
+            u_acts=u_acts,
+            u_ev_partner=u_ev_partner,
+            u_ev_weight=u_ev_weight,
+            G=G,
+        ):
             A_no0 = A_b.clone()
             A_no0[:, :, :, 0] = -1.0
             for idx_u in idxs:
@@ -327,9 +357,9 @@ def generate_rope_blind_dataset(
                 f"### Card `{card_id}` | L{l} | {side}",
                 f"- **S-lens:** `{s_reads[idx_u]}`",
                 f"- **R-lens:** `{r_reads[idx_u]}`",
-                f"- **Top peaks:** " + " ; ".join(f"`{c}`" for c in peaks),
-                f"- **95th-pct firings:** " + " ; ".join(f"`{c}`" for c in mid95),
-                f"- **Top attn events (⟦Q⟧ → ⟪K⟫):** " + " ; ".join(events),
+                "- **Top peaks:** " + " ; ".join(f"`{c}`" for c in peaks),
+                "- **95th-pct firings:** " + " ; ".join(f"`{c}`" for c in mid95),
+                "- **Top attn events (⟦Q⟧ → ⟪K⟫):** " + " ; ".join(events),
             ]
             block = "rot" if ci < rot else "free"
             cards.append({

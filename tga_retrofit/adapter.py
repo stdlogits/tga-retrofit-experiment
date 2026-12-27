@@ -1,4 +1,4 @@
-"""Model-general attention adapter built on ``neuron_lens.anatomy``, ``arch``, ``rules``, and ``transport``.
+"""Model-general attention adapter built on ``relp.adapters``, ``relp.rules``, and ``neuron_lens.models.arch``.
 
 Supports every causal LM family ``neuron_lens`` covers (Qwen3.5, Qwen3, OLMo 3, Olmo Hybrid,
 Olmicro, Gemma 4, GPT-NeoX/Pythia) without branching on model names:
@@ -19,9 +19,11 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
-from neuron_lens import anatomy, arch
-from neuron_lens.rules import gate_proj, is_gated, norm_eps, norm_weight
-from neuron_lens.transport import decoder_stack
+from neuron_lens.models import arch
+from relp.adapters import decoder_stack
+from relp.adapters import module as relp_module
+from relp.adapters import parts as relp_parts
+from relp.rules import gate_proj, is_gated, norm_eps, norm_weight
 from torch import Tensor, nn
 
 
@@ -305,12 +307,12 @@ class ModelAdapter:
 
         want = set(layers) if layers is not None else None
         for idx, dec_layer in enumerate(self.stack.layers):
-            parts = anatomy.parts(dec_layer)
+            parts = relp_parts(dec_layer)
             if parts.deltanet:
                 continue
             if want is not None and idx not in want:
                 continue
-            mod = anatomy.module(dec_layer, parts.mixer)
+            mod = relp_module(dec_layer, parts.mixer)
             lay = self.layout[idx]
             hd = lay.head_dim
             hq, hkv = lay.q_heads, lay.kv_heads

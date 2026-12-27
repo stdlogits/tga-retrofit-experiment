@@ -18,21 +18,26 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from relp.rules import gate_proj
+from sprout.optim import NAdam, NorMuonH, WSDSchedule, apply_schedule
 from torch import Tensor, nn
 
-from neuron_lens.rules import gate_proj
 from tga_retrofit.adapter import (
     AttnSpec,
     ModelAdapter,
     TeacherAttention,
     _out_proj,
-    apply_rope,
     causal_mask,
     configure_cuda,
     default_device,
     default_dtype,
 )
-from tga_retrofit.cache import DEFAULT_N_EVAL_E2E, DEFAULT_N_EVAL_LAYER, PinnedBatchPrefetcher, TeacherCache
+from tga_retrofit.cache import (
+    DEFAULT_N_EVAL_E2E,
+    DEFAULT_N_EVAL_LAYER,
+    PinnedBatchPrefetcher,
+    TeacherCache,
+)
 from tga_retrofit.distill import (
     _build_batch_schedule,
     _chunked_vocab_kl_dloss,
@@ -41,8 +46,7 @@ from tga_retrofit.distill import (
     _plan_vram_groups,
     kl_rows,
 )
-from tga_retrofit.optim import NAdam, NorMuonH, lr_multiplier, resolve_schedule, set_lr_multiplier
-from tga_retrofit.paths import SUMMARY, cache_dir, model_stem, run_dir
+from tga_retrofit.paths import cache_dir, run_dir
 from tga_retrofit.tga import Q_GAIN_MIN, TGALayer
 
 
@@ -131,7 +135,7 @@ def extract_vo_gate_weights(model_id: str, att_layers: list[int], device: torch.
     for l in att_layers:
         mod = adapter.modules[l]
         sp = adapter.specs[l]
-        hq, hkv, hd = sp.q_heads, sp.kv_heads, sp.head_dim
+        hq, hd = sp.q_heads, sp.head_dim
         if sp.gate_in_q:
             wq_raw = mod.q_proj.weight.detach().float().cpu().view(hq, 2 * hd, -1)
             wg = wq_raw[:, hd:].reshape(hq * hd, -1).clone()
@@ -318,7 +322,7 @@ def evaluate_local_gated(
             av_t = torch.matmul(A_t, v_h).transpose(1, 2).reshape(bs, cache.seq_len, -1)
             y_t = vo.project_out(av_t, g_t)
 
-            u, q, k, zq, zk = st.qk_parts(x)
+            _u, q, k, zq, _zk = st.qk_parts(x)
             B, H, T, HD = q.shape
             KV, G = sp.kv_heads, sp.gqa_groups
             lg_s = torch.matmul(q.view(B, KV, G, T, HD), k.unsqueeze(2).transpose(-1, -2)).reshape(B, H, T, T) * sp.scaling
@@ -413,7 +417,6 @@ def train_gated_distill(
     out_dir = run_dir(model_id, run_name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    t0 = time.time()
     print(
         f"=== Gated-Output bTGA Distill: {model_id} | run={run_name} | gate={gate_mode} "
         f"q_sink={use_q_sink} mask_pos0={mask_pos0} kl_w={kl_weight} steps={steps} lr={lr:g} gate_lr={gate_lr:g} ===",
@@ -469,17 +472,28 @@ def train_gated_distill(
                     unconstrained.append(p)
             gate_params.extend([p for p in gates[l].parameters() if p.requires_grad])
 
-        opt_m = NorMuonH([{"params": matrices, "lr": lr, "base_lr": lr}], lr=lr)
+        on_cuda = device.type == "cuda"
+        opt_m = NorMuonH(
+            [{"params": matrices, "lr": lr, "stable_lr": lr, "rate_name": "normuonh"}],
+            lr=lr,
+            compile=on_cuda,
+            bf16_ns=on_cuda,
+            momentum_dtype=torch.bfloat16 if on_cuda else torch.float32,
+        )
         opt_m.materialize()
-        nadam_groups = [{"params": q_gains, "lr": lr, "base_lr": lr, "min_val": Q_GAIN_MIN}]
+        nadam_groups: list[dict[str, object]] = [
+            {"params": q_gains, "lr": lr, "stable_lr": lr, "rate_name": "nadam_q_gain", "min_val": Q_GAIN_MIN}
+        ]
         if unconstrained:
-            nadam_groups.append({"params": unconstrained, "lr": lr, "base_lr": lr, "min_val": None})
-        opt_g = NAdam(nadam_groups, lr=lr)
+            nadam_groups.append(
+                {"params": unconstrained, "lr": lr, "stable_lr": lr, "rate_name": "nadam_bias", "min_val": None}
+            )
+        opt_g = NAdam(nadam_groups, lr=lr, compile=on_cuda)
         opt_g.materialize()
-        optimizers = [opt_m, opt_g]
+        optimizers: list[torch.optim.Optimizer] = [opt_m, opt_g]
         if gate_params:
             opt_gate = torch.optim.AdamW(
-                [{"params": gate_params, "lr": gate_lr, "base_lr": gate_lr}],
+                [{"params": gate_params, "lr": gate_lr, "stable_lr": gate_lr, "rate_name": "adamw_gate"}],
                 lr=gate_lr,
                 betas=(0.9, 0.95),
                 weight_decay=0.0,
@@ -506,6 +520,7 @@ def train_gated_distill(
 
         run_loss = torch.zeros((), device=device)
         t_grp = time.time()
+        schedule = WSDSchedule(total_steps=steps, ref_steps=ref_steps)
         try:
             for step in range(steps):
                 if vram_resident:
@@ -516,8 +531,8 @@ def train_gated_distill(
                     if step + 1 < steps:
                         prefetcher.submit([cache.n_calib + i for i in local_schedule[step + 1]])
 
-                mult = lr_multiplier(step, steps, ref_steps=ref_steps)
-                set_lr_multiplier(optimizers, mult)
+                mult = schedule.multiplier(step + 1)
+                apply_schedule(optimizers, schedule, step + 1)
                 for opt in optimizers:
                     opt.zero_grad(set_to_none=True)
 

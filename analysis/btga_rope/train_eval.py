@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import math
 import time
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from rslens.ica import moments
+from sprout.diagnostics import participation_ratio
+from sprout.optim import WSDSchedule, apply_schedule
 from torch import Tensor
 
 from analysis.btga_rope.rope_btga import (
@@ -32,12 +34,17 @@ from tga_retrofit.distill import (
     DEFAULT_LR,
     _build_batch_schedule,
     _chunked_vocab_kl_dloss,
+    build_optimizers,
     kl_rows,
-    pr_rows,
 )
-from tga_retrofit.ica import moments
-from tga_retrofit.optim import build_optimizers, lr_multiplier, resolve_schedule, set_lr_multiplier
-from tga_retrofit.paths import SUMMARY, cache_dir, ica_path, model_stem, q_ica_path, run_dir
+from tga_retrofit.paths import (
+    SUMMARY,
+    cache_dir,
+    ica_path,
+    model_stem,
+    q_ica_path,
+    run_dir,
+)
 from tga_retrofit.tga import rms_normalize
 
 
@@ -136,7 +143,7 @@ def evaluate_local_and_audit(
             rel_mse_sum += ((y_s - y_t).pow(2).mean() / y_t_sq).item() * B
 
             # Attention KL + SiLU lobe-cut checks (ReLU in place of SiLU without retraining)
-            def _attn_kl(q_t: Tensor, k_t: Tensor) -> float:
+            def _attn_kl(q_t: Tensor, k_t: Tensor, *, sp=sp, mask=mask, lp_t=lp_t) -> float:
                 k_r = k_t.repeat_interleave(sp.gqa_groups, dim=1) if sp.gqa_groups > 1 else k_t
                 lg = torch.matmul(q_t.float(), k_r.float().transpose(-1, -2)) * sp.scaling
                 lp_s = lg.masked_fill(~mask, -1e9).log_softmax(dim=-1)
@@ -150,7 +157,7 @@ def evaluate_local_and_audit(
             u_silu = u.transpose(1, 2)
             v_silu = k_neur.transpose(1, 2)
 
-            def _route(uu: Tensor, vv: Tensor) -> tuple[Tensor, Tensor]:
+            def _route(uu: Tensor, vv: Tensor, *, st=st, cos=cos, sin=sin) -> tuple[Tensor, Tensor]:
                 if isinstance(st, RoPEFullBTGALayer):
                     Bm = torch.stack([b.float() for b in st.q_bilinear], 0)
                     Cm = torch.stack([c.float() for c in st.k_bilinear], 0)
@@ -191,8 +198,8 @@ def evaluate_local_and_audit(
         k_rate = float((ZK > 0).float().mean().item())
         q_posE = float((U.clamp_min(0).pow(2).sum() / U.pow(2).sum().clamp_min(1e-12)).item())
         k_posE = float((V.clamp_min(0).pow(2).sum() / V.pow(2).sum().clamp_min(1e-12)).item())
-        q_pr = float(pr_rows(U).mean().item())
-        k_pr = float(pr_rows(V).mean().item())
+        q_pr = float(participation_ratio(U, dim=-1, order="l2").mean().item())
+        k_pr = float(participation_ratio(V, dim=-1, order="l2").mean().item())
         qk_list = [moments(U[:, h].reshape(-1, sp.head_dim))[0].median().item() for h in range(sp.q_heads)]
         kk_list = [moments(V[:, g].reshape(-1, sp.head_dim))[0].median().item() for g in range(sp.kv_heads)]
 
@@ -456,6 +463,7 @@ def train_variant(
     t_train = time.perf_counter()
     running = 0.0
     log_every = 200
+    schedule = WSDSchedule(total_steps=steps, ref_steps=ref_steps)
     with ThreadPoolExecutor(max_workers=1) as pool:
         fut = pool.submit(_fetch_cpu, 0)
         for step in range(steps):
@@ -463,8 +471,8 @@ def train_variant(
             if step + 1 < steps:
                 fut = pool.submit(_fetch_cpu, step + 1)
 
-            mult = lr_multiplier(step, steps, ref_steps=ref_steps)
-            set_lr_multiplier(optimizers, mult)
+            mult = schedule.multiplier(step + 1)
+            apply_schedule(optimizers, schedule, step + 1)
             for opt in optimizers:
                 opt.zero_grad(set_to_none=True)
 

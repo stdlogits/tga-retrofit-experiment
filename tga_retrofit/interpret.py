@@ -20,9 +20,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
-from neuron_lens import anatomy, arch, catalog, metric, mlp_neurons
-from neuron_lens.readout import layer_reads, s_tops
-from neuron_lens.weights import tensors as load_named_tensors
+from neuron_lens.estimator import metric
+from neuron_lens.models import anatomy, arch
+from neuron_lens.units import mlp as mlp_neurons
+from neuron_lens.units.readout import layer_reads, s_tops
+from neuron_lens.units.readout import load as load_readout_tables
+from sprout.diagnostics import participation_ratio
 from torch import Tensor
 
 from .adapter import (
@@ -34,21 +37,8 @@ from .adapter import (
     default_dtype,
 )
 from .cache import TeacherCache
-from .distill import pr_abs, pr_rows
 from .paths import SUMMARY, model_stem
 from .tga import TGALayer
-
-
-def _readout_tables(model_id: str, dev: torch.device) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Load kept token IDs, unembedding rows (fp16), final norm scale, and centred embeddings (fp16)."""
-    keep = catalog.kept(model_id)
-    nm = arch.names(model_id)
-    head = load_named_tensors(model_id, sorted(set(nm.values())))
-    unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
-    gamma = arch.final_scale(model_id, dev)
-    emb = arch.embed_rows(model_id, head[nm["embed"]][keep])
-    emb = (emb - emb.mean(dim=0)).to(dev, torch.float16)
-    return keep, unembed, gamma, emb
 
 
 def _scale_input_rows(W: Tensor, g1: Tensor | None, model_id: str) -> Tensor:
@@ -171,8 +161,8 @@ def collect_units(
         o["amass"].append(amass.transpose(1, 2).half().cpu())
         o["rate_sum"] += (z[:, skip:] > 0.0).float().mean().item() * B
         o["q_rate_sum"] += (z_q[:, skip:] > 0.0).float().mean().item() * B
-        o["key_pr_sum"] += pr_rows(k[:, :, skip:]).mean().item() * B
-        o["work_pr_sum"] += pr_abs(w[:, :, skip:]).mean().item() * B
+        o["key_pr_sum"] += participation_ratio(k[:, :, skip:], dim=-1, order="l2").mean().item() * B
+        o["work_pr_sum"] += participation_ratio(w[:, :, skip:], dim=-1, order="l1").mean().item() * B
         o["n"] += B
 
     t0 = time.time()
@@ -296,7 +286,7 @@ def read_units_through_lenses(
     t0 = time.time()
     log(f"running Stage 4 S-lens & R-lens reads for {model_id} across {len(att_layers)} layers ...")
     tok = AutoTokenizer.from_pretrained(model_id)
-    keep, unembed, gamma, emb = _readout_tables(model_id, device)
+    keep, unembed, gamma, emb = load_readout_tables(model_id, device)
     r_fit, s_fit = arch.fits(model_id)
     J_out = arch.lens(model_id, "R_out", r_fit)
     K_out = arch.lens(model_id, "S_out", s_fit)

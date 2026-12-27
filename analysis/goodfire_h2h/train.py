@@ -9,104 +9,41 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import math
 import time
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
+from goodfire_layer import (
+    GoodfireQKLayer,
+    fit_or_load_prenorm_k_ica,
+    ste_rate_hinge,
+)
+from sprout.optim import NorMuonH, WSDSchedule, apply_schedule
 from torch import Tensor
 
 from tga_retrofit.adapter import (
     ModelAdapter,
     TeacherAttention,
-    apply_rope,
     causal_mask,
     configure_cuda,
     default_device,
     default_dtype,
 )
-from tga_retrofit.cache import DEFAULT_N_EVAL_E2E, DEFAULT_N_EVAL_LAYER, PinnedBatchPrefetcher, TeacherCache
+from tga_retrofit.cache import (
+    DEFAULT_N_EVAL_E2E,
+    DEFAULT_N_EVAL_LAYER,
+    PinnedBatchPrefetcher,
+    TeacherCache,
+)
 from tga_retrofit.distill import (
     _build_batch_schedule,
     _chunked_vocab_kl_dloss,
-    _compiled_teacher_qk,
     _plan_vram_groups,
     kl_rows,
 )
-from tga_retrofit.kernels import flash_attn_kl, triton_available
-from tga_retrofit.optim import NorMuonH, lr_multiplier, resolve_schedule, set_lr_multiplier
 from tga_retrofit.paths import cache_dir, run_dir
-
-from goodfire_layer import (
-    PIN_MOMENTUM,
-    GoodfireQKLayer,
-    fit_or_load_prenorm_k_ica,
-    ste_rate_hinge,
-)
-
-
-def _goodfire_qk_train_fn(
-    x: Tensor,
-    wq_cat: Tensor,
-    wk_cat: Tensor,
-    dec_q: Tensor,
-    dec_k: Tensor,
-    bq: Tensor,
-    bk: Tensor,
-    q_gain: Tensor,
-    k_gain: Tensor,
-    pin_mean_k: Tensor,
-    pin_var_k: Tensor,
-    teacher_q_gain: Tensor | None,
-    teacher_k_gain: Tensor | None,
-    cos: Tensor | None,
-    sin: Tensor | None,
-    q_heads: int,
-    kv_heads: int,
-    n_neurons: int,
-    has_q_norm: bool,
-    has_k_norm: bool,
-    q_norm_eps: float,
-    k_norm_eps: float,
-    pin_eps: float,
-    keep_rope: bool,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    B, T, _ = x.shape
-    xm = x.to(wq_cat.dtype)
-
-    pre_q = F.linear(xm, wq_cat).view(B, T, q_heads, n_neurons).float() + bq.float()
-    z_q = F.relu(pre_q)
-    q_dec = torch.einsum("bthm,hmd->bthd", z_q, dec_q.float()) * q_gain.float()
-
-    k_raw = F.linear(xm, wk_cat).view(B, T, kv_heads, n_neurons).float()
-    k_valid = k_raw[:, 1:] if T > 1 else k_raw
-    flat = k_valid.reshape(-1, kv_heads, n_neurons)
-    bm = flat.mean(dim=0)
-    bv = flat.var(dim=0, unbiased=False)
-    with torch.no_grad():
-        pin_mean_k.mul_(1.0 - PIN_MOMENTUM).add_(bm, alpha=PIN_MOMENTUM)
-        pin_var_k.mul_(1.0 - PIN_MOMENTUM).add_(bv, alpha=PIN_MOMENTUM)
-    pre_k = (k_raw - bm) * torch.rsqrt(bv + pin_eps) - bk.float()
-    z_k = F.relu(pre_k)
-    k_dec = torch.einsum("btgm,gmd->btgd", z_k, dec_k.float()) * k_gain.float()
-
-    if has_q_norm and teacher_q_gain is not None:
-        q_dec = q_dec * torch.rsqrt(q_dec.pow(2).mean(dim=-1, keepdim=True) + q_norm_eps) * teacher_q_gain
-    if has_k_norm and teacher_k_gain is not None:
-        k_dec = k_dec * torch.rsqrt(k_dec.pow(2).mean(dim=-1, keepdim=True) + k_norm_eps) * teacher_k_gain
-
-    q_out = q_dec.transpose(1, 2)
-    k_out = k_dec.transpose(1, 2)
-    if keep_rope and cos is not None and sin is not None:
-        q_out = apply_rope(q_out, cos, sin)
-        k_out = apply_rope(k_out, cos, sin)
-    return q_out.contiguous(), k_out.contiguous(), pre_q, pre_k
-
-
-_compiled_gf_qk = torch.compile(_goodfire_qk_train_fn, fullgraph=True, dynamic=False)
 
 
 def _build_gf_optimizers(
@@ -120,10 +57,17 @@ def _build_gf_optimizers(
     for l in sorted(layers):
         matrices.extend(layers[l].matrices())
         adam_params.extend(layers[l].adamw_params())
-    opt_m = NorMuonH([{"params": matrices, "lr": lr, "base_lr": lr}], lr=lr)
+    on_cuda = any(p.is_cuda for p in matrices)
+    opt_m = NorMuonH(
+        [{"params": matrices, "lr": lr, "stable_lr": lr, "rate_name": "normuonh"}],
+        lr=lr,
+        compile=on_cuda,
+        bf16_ns=on_cuda,
+        momentum_dtype=torch.bfloat16 if on_cuda else torch.float32,
+    )
     opt_m.materialize()
     opt_a = torch.optim.AdamW(
-        [{"params": adam_params, "lr": adam_lr, "base_lr": adam_lr}],
+        [{"params": adam_params, "lr": adam_lr, "stable_lr": adam_lr, "rate_name": "adamw"}],
         lr=adam_lr,
         betas=(0.9, 0.95),
         weight_decay=0.0,
@@ -352,17 +296,16 @@ def train_goodfire(
     configure_cuda(device)
     compute_dtype = default_dtype(device)
     cache = TeacherCache(cache_dir(model_id, seq_len))
-    warmup_steps, flat_step, decay_start, decay_steps = resolve_schedule(steps, ref_steps=ref_steps)
+    schedule = WSDSchedule(total_steps=steps, ref_steps=ref_steps)
 
     out_dir = run_dir(model_id, run_name)
     out_dir.mkdir(parents=True, exist_ok=True)
-    use_triton = device.type == "cuda" and triton_available()
 
     t0 = time.time()
     print(
         f"=== Goodfire 2x ReLU Train: {model_id} | run={run_name} | rope={keep_rope} "
         f"cap={rate_cap} lam={rate_lambda:g} lr={lr:g} adam_lr={adam_lr:g} "
-        f"steps={steps} ref={ref_steps} B={batch_size} seed={seed} triton={use_triton} ===",
+        f"steps={steps} ref={ref_steps} B={batch_size} seed={seed} ===",
         flush=True,
     )
 
@@ -438,8 +381,8 @@ def train_goodfire(
                     if step + 1 < steps:
                         prefetcher.submit([cache.n_calib + i for i in local_schedule[step + 1]])
 
-                mult = lr_multiplier(step, steps, ref_steps=ref_steps)
-                set_lr_multiplier(optimizers, mult)
+                mult = schedule.multiplier(step + 1)
+                apply_schedule(optimizers, schedule, step + 1)
                 for opt in optimizers:
                     opt.zero_grad(set_to_none=True)
 
@@ -449,37 +392,17 @@ def train_goodfire(
                     sp = st.spec
                     x = x_batch[l]
                     cos, sin = ropes[l]
-                    wq_cat, wk_cat, dq, dk = st.stacked_weights()
-                    if use_triton:
-                        with torch.no_grad():
-                            qt, kt = _compiled_teacher_qk(
-                                x, ta.Wq, ta.Wk, ta.bq, ta.bk, ta.q_gain, ta.k_gain, cos, sin,
-                                sp.q_heads, sp.kv_heads, sp.head_dim,
-                                sp.has_q_norm, sp.has_k_norm, sp.q_norm_full_proj, sp.k_norm_full_proj,
-                                sp.q_norm_eps, sp.k_norm_eps,
-                            )
-                        qs, ks, pre_q, pre_k = _compiled_gf_qk(
-                            x, wq_cat, wk_cat, dq, dk, st.bq, st.bk, st.q_gain, st.k_gain,
-                            st.pin_mean_k, st.pin_var_k, st.teacher_q_gain, st.teacher_k_gain,
-                            cos, sin, sp.q_heads, sp.kv_heads, st.n_neurons,
-                            sp.has_q_norm, sp.has_k_norm, sp.q_norm_eps, sp.k_norm_eps,
-                            st.pin_eps, st.keep_rope,
-                        )
-                        kl_l = flash_attn_kl(
-                            qt, kt, qs, ks, scaling=sp.scaling, skip=skip, sliding_window=sp.sliding_window
-                        )
-                    else:
-                        with torch.no_grad():
-                            lp_t, _, _ = ta.attn_logp(x, cos, sin, masks[l])
-                        qs, ks, _, _, pre_q, pre_k, _, _ = st.qk_parts(x, cos, sin)
-                        B, H, T, HD = qs.shape
-                        KV, G = sp.kv_heads, sp.gqa_groups
-                        lg = (
-                            torch.matmul(qs.view(B, KV, G, T, HD), ks.unsqueeze(2).transpose(-1, -2)).reshape(B, H, T, T)
-                            * sp.scaling
-                        )
-                        lp_s = lg.masked_fill(~masks[l], -1e9).log_softmax(-1)
-                        kl_l = kl_rows(lp_t, lp_s)[..., skip:].mean()
+                    with torch.no_grad():
+                        lp_t, _, _ = ta.attn_logp(x, cos, sin, masks[l])
+                    qs, ks, _, _, pre_q, pre_k, _, _ = st.qk_parts(x, cos, sin)
+                    B, H, T, HD = qs.shape
+                    KV, G = sp.kv_heads, sp.gqa_groups
+                    lg = (
+                        torch.matmul(qs.view(B, KV, G, T, HD), ks.unsqueeze(2).transpose(-1, -2)).reshape(B, H, T, T)
+                        * sp.scaling
+                    )
+                    lp_s = lg.masked_fill(~masks[l], -1e9).log_softmax(-1)
+                    kl_l = kl_rows(lp_t, lp_s)[..., skip:].mean()
 
                     pen_l = (
                         rate_lambda * ste_rate_hinge(pre_q, pre_k, target=rate_cap, skip=skip)

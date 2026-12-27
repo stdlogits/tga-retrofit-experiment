@@ -17,19 +17,27 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
-from torch import Tensor
-
-from neuron_lens import anatomy, arch, metric, mlp_neurons
-from neuron_lens.corpus import lens_docs
+from neuron_lens.estimator import metric
+from neuron_lens.models import anatomy, arch
 from neuron_lens.paths import CORPUS_DIR
-from neuron_lens.readout import layer_reads, s_tops
+from neuron_lens.units import mlp as mlp_neurons
+from neuron_lens.units.readout import layer_reads, s_tops
+from neuron_lens.units.readout import load as load_readout_tables
+from torch import Tensor
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from tga_retrofit.adapter import AttnSpec, ModelAdapter, TeacherAttention, apply_rope, causal_mask, configure_cuda, default_device, default_dtype
+from tga_retrofit.adapter import (
+    AttnSpec,
+    ModelAdapter,
+    TeacherAttention,
+    causal_mask,
+    configure_cuda,
+    default_device,
+    default_dtype,
+)
 from tga_retrofit.cache import TeacherCache
-from tga_retrofit.interpret import _readout_tables, _scale_input_rows
-from tga_retrofit.paths import SUMMARY, cache_dir, ica_path, model_stem, q_ica_path, run_dir
+from tga_retrofit.interpret import _scale_input_rows
+from tga_retrofit.paths import cache_dir, ica_path, model_stem, q_ica_path, run_dir
 from tga_retrofit.tga import TGALayer
 
 
@@ -65,7 +73,7 @@ def _collect_layer_inputs_and_rope(
     device: torch.device,
 ) -> tuple[dict[int, Tensor], dict[int, tuple[Tensor | None, Tensor | None]]]:
     """Run LM (teacher if students is None, else patched bTGA) and capture CPU BF16 inputs x per layer."""
-    n_docs, seq_len = docs.shape
+    n_docs, _seq_len = docs.shape
     xs: dict[int, list[Tensor]] = {l: [] for l in adapter.att_layers}
     ropes: dict[int, tuple[Tensor | None, Tensor | None]] = {}
 
@@ -150,7 +158,7 @@ def generate_blind_dataset(
         torch.mps.empty_cache()
 
     # Load S/R lens tables
-    keep, unembed, gamma, emb = _readout_tables(model_id, device)
+    keep, unembed, gamma, emb = load_readout_tables(model_id, device)
     r_fit, s_fit = arch.fits(model_id)
     J_out = arch.lens(model_id, "R_out", r_fit)
     K_out = arch.lens(model_id, "S_out", s_fit)
@@ -236,7 +244,14 @@ def generate_blind_dataset(
         K_in = K_out[l - 1].to(device)
         G_mat = metric.read_metric(model_id, J_in, s2)
 
-        def _lens_read(rows: Tensor) -> tuple[list[str], list[str]]:
+        def _lens_read(
+            rows: Tensor,
+            *,
+            g1=g1,
+            K_in=K_in,
+            G_mat=G_mat,
+            J_in=J_in,
+        ) -> tuple[list[str], list[str]]:
             cov = _scale_input_rows(rows.to(device), g1, model_id)
             cs = cov @ K_in
             cs_u = cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30)
@@ -371,9 +386,9 @@ def generate_blind_dataset(
                 f"### Card `{card_id}` | L{l} | {side}",
                 f"- **S-lens:** `{s_reads[idx_u]}`",
                 f"- **R-lens:** `{r_reads[idx_u]}`",
-                f"- **Top peaks:** " + " ; ".join(f"`{c}`" for c in peaks),
-                f"- **95th-pct firings:** " + " ; ".join(f"`{c}`" for c in mid95),
-                f"- **Top attn events (⟦Q⟧ → ⟪K⟫):** " + " ; ".join(events),
+                "- **Top peaks:** " + " ; ".join(f"`{c}`" for c in peaks),
+                "- **95th-pct firings:** " + " ; ".join(f"`{c}`" for c in mid95),
+                "- **Top attn events (⟦Q⟧ → ⟪K⟫):** " + " ; ".join(events),
             ]
             cards.append({
                 "card_id": card_id,

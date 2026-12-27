@@ -17,96 +17,12 @@ import math
 from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch import Tensor
-
-try:
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _fla_chunk_gdn
-except (ImportError, OSError):
-    _fla_chunk_gdn = None
+from sprout.diagnostics import bilinear_matrix_stats
+from sprout.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence, l2norm
+from torch import Tensor, nn
 
 QK_NORM_EPS = 1e-6
-
-
-def l2norm(x: Tensor, dim: int = -1, eps: float = QK_NORM_EPS) -> Tensor:
-    """FP32 per-head L2 normalization returned in the input dtype."""
-    f = x.float()
-    return (f * torch.rsqrt((f * f).sum(dim=dim, keepdim=True) + eps)).to(x.dtype)
-
-
-def _causal_depthwise_conv_silu(
-    x: Tensor,
-    weight: Tensor,
-    *,
-    use_relu: bool = False,
-) -> Tensor:
-    """Apply causal depthwise 1D conv + SiLU (or ReLU for lobe-cut) to ``x`` ``[B, T, C]``."""
-    # weight: [C, 1, K]
-    w = weight if weight.ndim == 3 else weight.unsqueeze(1)
-    ks = w.shape[-1]
-    xt = x.transpose(1, 2)
-    out = F.conv1d(xt, w.to(xt.dtype), bias=None, padding=ks - 1, groups=x.shape[-1])[:, :, : x.shape[1]]
-    out = F.relu(out) if use_relu else F.silu(out)
-    return out.transpose(1, 2)
-
-
-def _portable_chunk_gdn(
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
-    g: Tensor,
-    beta: Tensor,
-    chunk_size: int = 64,
-) -> Tensor:
-    """Pure-PyTorch chunked gated delta rule (CPU/MPS fallback; Q/K already L2-normalized)."""
-    initial_dtype = query.dtype
-    query, key, value, beta, g = [
-        x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
-    ]
-    batch_size, num_heads, sequence_length, k_head_dim = key.shape
-    v_head_dim = value.shape[-1]
-    pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
-    if pad_size:
-        query = F.pad(query, (0, 0, 0, pad_size))
-        key = F.pad(key, (0, 0, 0, pad_size))
-        value = F.pad(value, (0, 0, 0, pad_size))
-        beta = F.pad(beta, (0, pad_size))
-        g = F.pad(g, (0, pad_size))
-    total_seq = sequence_length + pad_size
-    query = query * (k_head_dim ** -0.5)
-
-    v_beta = value * beta.unsqueeze(-1)
-    k_beta = key * beta.unsqueeze(-1)
-    query, key, value, k_beta, v_beta = [
-        x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1])
-        for x in (query, key, value, k_beta, v_beta)
-    ]
-    g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size).cumsum(dim=-1)
-    mask_u = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
-    decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
-    attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(mask_u, 0)
-    for i in range(1, chunk_size):
-        row = attn[..., i, :i].clone()
-        sub = attn[..., :i, :i].clone()
-        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
-    value = attn @ v_beta
-    k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
-
-    state = torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device)
-    out = torch.zeros_like(value)
-    for i in range(total_seq // chunk_size):
-        q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
-        a_i = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
-        v_new = v_i - k_cumdecay[:, :, i] @ state
-        out[:, :, i] = (q_i * g[:, :, i, :, None].exp()) @ state + a_i @ v_new
-        state = (
-            state * g[:, :, i, -1, None, None].exp()
-            + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
-        )
-    out = out.reshape(batch_size, num_heads, -1, v_head_dim)[:, :, :sequence_length]
-    return out.transpose(1, 2).contiguous().to(initial_dtype)
 
 
 class BilinearGDNWrapper(nn.Module):
@@ -192,9 +108,9 @@ class BilinearGDNWrapper(nn.Module):
 
         batch_size, seq_len, _ = hidden_states.shape
 
-        q = _causal_depthwise_conv_silu(orig.q_proj(hidden_states), self.q_conv_w, use_relu=self._lobe_cut_q)
-        k = _causal_depthwise_conv_silu(orig.k_proj(hidden_states), self.k_conv_w, use_relu=self._lobe_cut_k)
-        v = _causal_depthwise_conv_silu(orig.v_proj(hidden_states), self.v_conv_w, use_relu=False)
+        q = (F.relu if self._lobe_cut_q else F.silu)(causal_depthwise_conv(orig.q_proj(hidden_states), self.q_conv_w))
+        k = (F.relu if self._lobe_cut_k else F.silu)(causal_depthwise_conv(orig.k_proj(hidden_states), self.k_conv_w))
+        v = F.silu(causal_depthwise_conv(orig.v_proj(hidden_states), self.v_conv_w))
 
         q_raw = q.view(batch_size, seq_len, -1, self.head_k_dim)
         k_raw = k.view(batch_size, seq_len, -1, self.head_k_dim)
@@ -206,8 +122,8 @@ class BilinearGDNWrapper(nn.Module):
             k_raw = k_raw.repeat_interleave(expand_ratio, dim=2)
 
         # Explicit FP32 L2-norm before bilinear routing (exact match to pretrain-experiment C).
-        q_norm = l2norm(q_raw, dim=-1, eps=QK_NORM_EPS)
-        k_norm = l2norm(k_raw, dim=-1, eps=QK_NORM_EPS)
+        q_norm = l2norm(q_raw, eps=QK_NORM_EPS)
+        k_norm = l2norm(k_raw, eps=QK_NORM_EPS)
 
         if self.qk_bilinear is not None:
             B = torch.stack(tuple(self.qk_bilinear), dim=0).to(q_norm.dtype)  # [H, K, K]
@@ -226,23 +142,21 @@ class BilinearGDNWrapper(nn.Module):
         beta = orig.b_proj(hidden_states).sigmoid()
         if orig.allow_neg_eigval:
             beta = beta * 2.0
-        g = -orig.A_log.float().exp() * F.softplus(orig.a_proj(hidden_states).float() + orig.dt_bias)
+        g = gdn_decay(orig.a_proj(hidden_states), orig.A_log, orig.dt_bias)
 
         if self._capture_fn is not None:
             self._capture_fn(self.layer_idx, q_raw, k_raw, q_norm, k_norm, q_routed, v_in, beta, g)
 
-        if hidden_states.is_cuda and _fla_chunk_gdn is not None:
-            output, _ = _fla_chunk_gdn(
-                q_routed,
-                k_in,
-                v_in,
-                g=g,
-                beta=beta.float(),
-                use_qk_l2norm_in_kernel=False,
-                output_final_state=False,
-            )
-        else:
-            output = _portable_chunk_gdn(q_routed, k_in, v_in, g=g, beta=beta)
+        output, _ = gdn_recurrence(
+            (q_routed * (self.head_k_dim**-0.5)).transpose(1, 2),
+            k_in.transpose(1, 2),
+            v_in.transpose(1, 2),
+            None,
+            beta.float().transpose(1, 2),
+            decay_h=g.transpose(1, 2),
+            allow_fla=True,
+            return_bhtd=False,
+        )
 
         gate = orig.g_proj(hidden_states)
         output = output.reshape(-1, self.head_v_dim)
@@ -320,16 +234,12 @@ def bilinear_stats(wrappers: dict[int, BilinearGDNWrapper]) -> dict[str, float]:
         if B is None:
             continue
         Bf = B.detach().float()
-        H, K, _ = Bf.shape
+        stats = bilinear_matrix_stats(Bf)
+        K = Bf.shape[-1]
         eye = torch.eye(K, device=Bf.device, dtype=torch.float32)
-        norm_b = Bf.norm(dim=(-2, -1)).clamp_min(1e-12)
-        norm_i = math.sqrt(K)
-        diag = Bf.diagonal(dim1=-2, dim2=-1)
-        cos = diag.sum(dim=-1) / (norm_b * norm_i)
-        diag_e = diag.square().sum(dim=-1) / norm_b.square()
-        rel_diff = (Bf - eye).norm(dim=(-2, -1)) / norm_i
-        cos_vals.append(cos.mean().item())
-        diag_e_vals.append(diag_e.mean().item())
+        rel_diff = (Bf - eye).norm(dim=(-2, -1)) / math.sqrt(K)
+        cos_vals.append(stats["cos_to_eye"])
+        diag_e_vals.append(stats["diag_E"])
         rel_diff_vals.append(rel_diff.mean().item())
     if not cos_vals:
         return {"cos_B_I": 1.0, "diag_energy": 1.0, "rel_diff_I": 0.0}

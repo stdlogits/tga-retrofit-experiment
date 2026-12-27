@@ -8,20 +8,30 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from sprout.diagnostics import (
+    bilinear_matrix_stats,
+    excess_kurtosis,
+    participation_ratio,
+    pos_energy_frac,
+)
 from torch import Tensor
 
-from tga_retrofit.adapter import AttnSpec, TeacherAttention, causal_mask, configure_cuda, default_device
+from tga_retrofit.adapter import (
+    AttnSpec,
+    TeacherAttention,
+    causal_mask,
+    configure_cuda,
+    default_device,
+)
 from tga_retrofit.cache import TeacherCache
-from tga_retrofit.distill import kl_rows, pr_abs, pr_rows
+from tga_retrofit.distill import kl_rows
 from tga_retrofit.paths import SUMMARY, cache_dir, model_stem, run_dir
 from tga_retrofit.tga import TGALayer, rms_normalize
 
 
-def _kurtosis(x: Tensor) -> Tensor:
-    """Excess kurtosis along dim 0 for ``x`` ``[N, ...]``."""
-    xc = x.float() - x.float().mean(dim=0, keepdim=True)
-    v = xc.pow(2).mean(dim=0).clamp_min(1e-12)
-    return xc.pow(4).mean(dim=0) / v.pow(2) - 3.0
+def _nan_median(x: Tensor) -> float:
+    valid = x[~torch.isnan(x)]
+    return float(valid.median().item()) if valid.numel() else float("nan")
 
 
 def _lobe_cut_kl(
@@ -105,7 +115,7 @@ def audit_checkpoint(
             cm = k.cumsum(dim=2) / n_pos
             dk_h = (torch.matmul(A.view(B, KV, G, T, T), k.unsqueeze(2)) - cm.unsqueeze(2)).reshape(B, H, T, HD)
             w_chan = (q * dk_h) * sp.scaling
-            work_pr_sum += pr_abs(w_chan[:, :, skip:]).mean().item() * bs
+            work_pr_sum += participation_ratio(w_chan[:, :, skip:], dim=-1, order="l1").mean().item() * bs
 
             u_abs = u[:, :, skip:].abs().permute(1, 0, 2, 3).reshape(H, -1, HD)
             dk_abs = dk_h[:, :, skip:].abs().permute(1, 0, 2, 3).reshape(H, -1, HD)
@@ -133,8 +143,8 @@ def audit_checkpoint(
         q_mean_std_signed = zq.mean(dim=0) / zq.std(dim=0, unbiased=False).clamp_min(1e-6)
         q_rate = (zq > 0).float().mean(dim=0)
         k_rate = (zk > 0).float().mean(dim=0)
-        q_pos_e = (q_act.pow(2) * (zq > 0)).sum() / q_act.pow(2).sum().clamp_min(1e-12)
-        k_pos_e = (k_act.pow(2) * (zk > 0)).sum() / k_act.pow(2).sum().clamp_min(1e-12)
+        q_pos_e = pos_energy_frac(q_act)
+        k_pos_e = pos_energy_frac(k_act)
 
         twin_heads = 0
         ka_c = ka - ka.mean(dim=0, keepdim=True)
@@ -147,13 +157,13 @@ def audit_checkpoint(
 
         bm_cpu = bm.detach().float().cpu()
         hd = sp.head_dim
-        diag_e = (bm_cpu.diagonal(dim1=-2, dim2=-1).pow(2).sum(dim=-1) / bm_cpu.pow(2).sum(dim=(-2, -1)).clamp_min(1e-12)).mean().item()
-        neg_frac = (bm_cpu < 0).float().mean().item()
-        neg_e = ((bm_cpu.pow(2) * (bm_cpu < 0)).sum(dim=(-2, -1)) / bm_cpu.pow(2).sum(dim=(-2, -1)).clamp_min(1e-12)).mean().item()
-        row_pr = pr_rows(bm_cpu).mean().item()
-        col_pr = pr_rows(bm_cpu.transpose(-1, -2)).mean().item()
-        sv = torch.linalg.svdvals(bm_cpu)
-        sv_pr = (sv.pow(2).sum(dim=-1).pow(2) / sv.pow(4).sum(dim=-1).clamp_min(1e-12)).mean().item()
+        bstats = bilinear_matrix_stats(bm_cpu)
+        diag_e = bstats["diag_E"]
+        neg_frac = bstats["neg_frac"]
+        neg_e = bstats["neg_E"]
+        row_pr = bstats["row_pr"]
+        col_pr = bstats["col_pr"]
+        sv_pr = bstats["sv_pr"]
 
         mean_u = ua.mean(dim=0)
         rms_sv = bm_cpu.norm(dim=(-2, -1)) / math.sqrt(hd)
@@ -179,12 +189,12 @@ def audit_checkpoint(
             "q_mean_std_p90": q_mean_std_signed.abs().quantile(0.9).item(),
             "q_rate_med": q_rate.median().item(),
             "q_pos_E": q_pos_e.item(),
-            "q_kurt": _kurtosis(q_act).median().item(),
-            "q_pr": pr_rows(ua).mean().item(),
+            "q_kurt": _nan_median(excess_kurtosis(q_act, dim=0)),
+            "q_pr": participation_ratio(ua, dim=-1, order="l2").mean().item(),
             "k_rate_med": k_rate.median().item(),
             "k_pos_E": k_pos_e.item(),
-            "k_kurt": _kurtosis(k_act).median().item(),
-            "k_pr": pr_rows(ka).mean().item(),
+            "k_kurt": _nan_median(excess_kurtosis(k_act, dim=0)),
+            "k_pr": participation_ratio(ka, dim=-1, order="l2").mean().item(),
             "q_gain_max": st.q_gain.detach().float().max().item(),
             "twin_heads": twin_heads,
             "n_kv_heads": sp.kv_heads,
@@ -287,11 +297,14 @@ def generate_edge_cards(
     device: torch.device,
 ) -> str:
     """Generate by-eye bTGA edge cards: top routing edges (q_a --B[a,b]--> k_b) with S/R lens reads & events."""
-    from neuron_lens import anatomy, arch, metric, mlp_neurons
-    from neuron_lens.readout import layer_reads, s_tops
+    from neuron_lens.estimator import metric
+    from neuron_lens.models import anatomy, arch
+    from neuron_lens.units import mlp as mlp_neurons
+    from neuron_lens.units.readout import layer_reads, s_tops
+    from neuron_lens.units.readout import load as load_readout_tables
     from transformers import AutoTokenizer
 
-    from tga_retrofit.interpret import _readout_tables, _scale_input_rows
+    from tga_retrofit.interpret import _scale_input_rows
 
     ckpt = torch.load(ckpt_path, weights_only=False)
     cfg = ckpt["config"]
@@ -314,7 +327,7 @@ def generate_edge_cards(
     has_lenses = True
     lens_err = ""
     try:
-        keep, unembed, gamma, emb = _readout_tables(model_id, device)
+        keep, unembed, gamma, emb = load_readout_tables(model_id, device)
         r_fit, s_fit = arch.fits(model_id)
         J_out = arch.lens(model_id, "R_out", r_fit)
         K_out = arch.lens(model_id, "S_out", s_fit)
@@ -322,7 +335,7 @@ def generate_edge_cards(
         centre = arch.centred(model_id)
         layout = arch.layout(model_id)
         tok_strs = [repr(tok.decode([int(keep[i])]))[1:-1].replace("|", "¦") for i in range(keep.numel())]
-    except Exception as e:
+    except (OSError, RuntimeError, ValueError, KeyError, FileNotFoundError) as e:
         has_lenses = False
         lens_err = str(e)
 
@@ -356,7 +369,14 @@ def generate_edge_cards(
             K_in = K_out[l - 1].to(device) if has_prev else None
             G_mat = metric.read_metric(model_id, J_in, s2) if has_prev else None
 
-            def _read_side(cov: Tensor) -> tuple[Tensor, Tensor]:
+            def _read_side(
+                cov: Tensor,
+                *,
+                K_in=K_in,
+                has_prev=has_prev,
+                G_mat=G_mat,
+                J_in=J_in,
+            ) -> tuple[Tensor, Tensor]:
                 cs = cov @ K_in if K_in is not None else cov
                 cs_u = cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30)
                 st_res = s_tops(cs_u, emb, (1,), top_k_tokens)
@@ -437,13 +457,13 @@ def generate_edge_cards(
             q_max_v, q_max_p = U[:, h, :, a].max(dim=1)
             q_top_d = q_max_v.topk(min(3, n_docs)).indices.tolist()
             lines.append(
-                "- **top q{a}:** ".format(a=a)
+                f"- **top q{a}:** "
                 + "; ".join(f"`{_ctx(d, int(q_max_p[d]) + skip, win=3, mark='⟦⟧')}` ({q_max_v[d]:.2f})" for d in q_top_d)
             )
             k_max_v, k_max_p = K[:, g, :, b].max(dim=1)
             k_top_d = k_max_v.topk(min(3, n_docs)).indices.tolist()
             lines.append(
-                "- **top k{b}:** ".format(b=b)
+                f"- **top k{b}:** "
                 + "; ".join(f"`{_ctx(d, int(k_max_p[d]) + skip, win=3, mark='⟪⟫')}` ({k_max_v[d]:.2f})" for d in k_top_d)
             )
             ev_w = (U[:, h, :, a] * DK[:, h, :, b] * b_val * sp.scaling).abs()
