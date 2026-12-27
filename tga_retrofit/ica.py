@@ -43,8 +43,9 @@ def to_retrofit_basis(X: Tensor, raw: Mapping[str, Any]) -> dict[str, Tensor | i
         tau = torch.ones(d, dtype=torch.float64)
         s = torch.ones(d, dtype=torch.float64)
     else:
-        y = (X.detach().cpu().double() - mu) @ W.T
-        tau = y.std(dim=0)
+        work = X.device if X.device.type == "cuda" else torch.device("cpu")
+        y = (X.detach().to(work).double() - mu.to(work)) @ W.to(work).T
+        tau = y.std(dim=0).cpu()
         _, skew = moments(y)
         s = torch.where(skew >= 0.0, 1.0, -1.0).double()
         if rank < d:
@@ -196,8 +197,9 @@ def _fit_model_ica_side(
 
             pcas_e = [whiten_pca(xe_h[:, g], rank_tol=rank_tol, device=device) for g in range(n_heads)]
             pcas_o = [whiten_pca(xo_h[:, g], rank_tol=rank_tol, device=device) for g in range(n_heads)]
-            even_cpu = xe_h.cpu()
-            odd_cpu = xo_h.cpu()
+            work = device if device.type == "cuda" else torch.device("cpu")
+            even_work = xe_h if xe_h.device == work else xe_h.to(work)
+            odd_work = xo_h if xo_h.device == work else xo_h.to(work)
             del xe_h, xo_h
 
             solved = fastica_batched(
@@ -210,11 +212,11 @@ def _fit_model_ica_side(
             for g in range(n_heads):
                 Re, it_e = solved[g]
                 Ro, it_o = solved[n_heads + g]
-                fit_e = basis_from_pca(even_cpu[:, g], pcas_e[g], Re, it_e)
-                fit_o = basis_from_pca(odd_cpu[:, g], pcas_o[g], Ro, it_o)
+                fit_e = basis_from_pca(even_work[:, g], pcas_e[g], Re, it_e)
+                fit_o = basis_from_pca(odd_work[:, g], pcas_o[g], Ro, it_o)
 
-                ko_c = odd_cpu[:, g].double() - fit_e["mu"]
-                y_ica = ko_c @ fit_e["W"].T
+                ko_c = odd_work[:, g].double() - fit_e["mu"].to(work)
+                y_ica = ko_c @ fit_e["W"].to(work).T
                 r = int(fit_e["rank"])
                 ku_nat, sk_nat = moments(ko_c)
                 ku_ica, sk_ica = moments(y_ica[:, :r])
@@ -237,7 +239,7 @@ def _fit_model_ica_side(
                     f"|skew| {stats['skew_nat']:.2f}->{stats['skew_ica']:.2f} "
                     f"split-half {stats['split_half']:.2f} ({stats['split_null']:.2f}) iters={stats['n_iter']}"
                 )
-            del pcas_e, pcas_o, even_cpu, odd_cpu, solved
+            del pcas_e, pcas_o, even_work, odd_work, solved
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
