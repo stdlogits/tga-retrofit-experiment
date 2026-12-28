@@ -49,7 +49,7 @@ head-to-head scripts (`analysis/goodfire_h2h/`).
 
 ## Shared dependencies & layout
 
-- Core shared primitives come from `stdlogits/core` (`sprout-lm>=1.0.4`, `rslens>=1.1.1`, `relp-lm>=1.0.2`) and
+- Core shared primitives come from `stdlogits/core` (`sprout-lm>=1.0.5`, `rslens>=1.1.1`, `relp-lm>=1.0.2`) and
   `neuron-lens`:
   - `sprout`: `sprout.optim` (`NorMuonH`, `NAdam`, `WSDSchedule`, `apply_schedule`), `sprout.gdn_ops`
     (`causal_depthwise_conv`, `gdn_decay`, `gdn_recurrence`, `l2norm`), and `sprout.diagnostics`
