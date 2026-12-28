@@ -16,9 +16,9 @@ dependencies = [
     "neuron-lens>=0.1",
     "numpy",
     "pyarrow",
-    "relp-lm>=1.0.2",
-    "rslens>=1.1.1",
-    "sprout-lm>=1.0.5",
+    "relp-lm>=1.0.3",
+    "rslens>=1.1.2",
+    "sprout-lm>=1.0.6",
     "torch",
     "transformers>=5",
 ]
