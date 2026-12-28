@@ -140,7 +140,7 @@ Trained end-to-end on chunked next-token CE loss (`sprout.optim.NorMuonH` + `NAd
 ## Quickstart
 
 Requires Python 3.12+, PyTorch (CUDA + Triton recommended; MPS/CPU supported), `stdlogits/core` packages
-(`sprout-lm>=1.0.3`, `rslens>=1.0.1`, `relp-lm>=1.0.1`), and a sibling checkout of
+(`sprout-lm>=1.0.4`, `rslens>=1.1.1`, `relp-lm>=1.0.2`), and a sibling checkout of
 [`neuron-lens`](https://github.com/stdlogits/neuron-lens) with its activation corpora (`act-dclm.jsonl`,
 `act-code.jsonl`):
 
