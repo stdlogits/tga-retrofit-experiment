@@ -18,7 +18,7 @@ dependencies = [
     "pyarrow",
     "relp-lm>=1.0.3",
     "rslens>=1.1.2",
-    "sprout-lm>=1.0.6",
+    "sprout-lm>=1.1.0",
     "torch",
     "transformers>=5",
 ]
