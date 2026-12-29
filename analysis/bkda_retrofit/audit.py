@@ -13,12 +13,12 @@ from sprout.diagnostics import bilinear_matrix_stats, excess_kurtosis
 from torch import Tensor
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from analysis.bgdn_retrofit.audit import _fmt_context
-from tga_retrofit.adapter import configure_cuda, default_device, default_dtype
-
 from .bkda import (
     BilinearKDAWrapper,
     bkda_param_stats,
+    configure_cuda,
+    default_device,
+    default_dtype,
     ensure_olmicro_compat,
     install_bkda,
     load_bkda_state,
@@ -27,6 +27,16 @@ from .bkda import (
     unwrap_bkda,
 )
 from .train import eval_ce_and_kl_fast
+
+
+def _fmt_context(tok, ids_row: Tensor, pos: int, open_m: str, close_m: str, win: int = 5) -> str:
+    lo = max(0, pos - win)
+    hi = min(len(ids_row), pos + win + 1)
+    parts = []
+    for p in range(lo, hi):
+        s = tok.decode([int(ids_row[p].item())]).replace("\n", "⏎").replace("\r", "")
+        parts.append(f"{open_m}{s}{close_m}" if p == pos else s)
+    return "".join(parts).strip()
 
 
 def _top_contexts_signed(

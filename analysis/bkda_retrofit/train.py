@@ -21,11 +21,12 @@ from sprout.optim import NAdam, NorMuonH, WSDSchedule, apply_schedule
 from torch import Tensor
 from transformers import AutoModelForCausalLM
 
-from tga_retrofit.adapter import configure_cuda, default_device, default_dtype
-
 from .bkda import (
     BilinearKDAWrapper,
     bkda_param_stats,
+    configure_cuda,
+    default_device,
+    default_dtype,
     ensure_olmicro_compat,
     extract_bkda_state,
     install_bkda,

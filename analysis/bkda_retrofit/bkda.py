@@ -37,6 +37,30 @@ from torch import Tensor, nn
 QK_NORM_EPS = 1e-6
 
 
+def default_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def default_dtype(device: torch.device) -> torch.dtype:
+    if device.type in ("cuda", "mps"):
+        return torch.bfloat16
+    return torch.float32
+
+
+def configure_cuda(device: torch.device) -> None:
+    """Enable TF32 and reduced-precision BF16 reductions on CUDA GPUs (4090, H100)."""
+    if device.type != "cuda":
+        return
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
+    torch.set_float32_matmul_precision("high")
+
+
 def ensure_olmicro_compat() -> None:
     """Provide compatibility alias for Olmicro remote modeling code on transformers >= 5.27."""
     import transformers.integrations as ti

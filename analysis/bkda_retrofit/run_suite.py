@@ -9,9 +9,7 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM
 
-from tga_retrofit.adapter import configure_cuda, default_device, default_dtype
-
-from .bkda import ensure_olmicro_compat
+from .bkda import configure_cuda, default_device, default_dtype, ensure_olmicro_compat
 from .screen import verify_step0_equivalence
 from .train import ALL_MODES, compute_wrapped_base_reference, train_bkda_arm
 

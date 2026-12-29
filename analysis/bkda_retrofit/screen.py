@@ -10,9 +10,14 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM
 
-from tga_retrofit.adapter import configure_cuda, default_device, default_dtype
-
-from .bkda import ensure_olmicro_compat, install_bkda, unwrap_bkda
+from .bkda import (
+    configure_cuda,
+    default_device,
+    default_dtype,
+    ensure_olmicro_compat,
+    install_bkda,
+    unwrap_bkda,
+)
 from .train import compute_wrapped_base_reference, train_bkda_arm
 
 
