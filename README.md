@@ -89,6 +89,30 @@ Key takeaways from the bGDN retrofit study ([data/summary/bgdn_olmicro-810m-base
   repulsive negative entries (`pos_only`) loses **42%** of the DCLM gain (`2.88576 → 2.88799`). Unlike unpinned bTGA,
   GDN's native `conv1d → SiLU → L2norm` shows zero query-linearization or negative-lobe escape (`uSurv = 1.001`).
 
+### 3. bKDA retrofit on pretrained Gated DeltaNet (`Olmicro-810M-base`)
+
+Upgrading GDN's scalar per-head decay to uniform-initialized per-key-channel vector decay (`f_proj`, `dt_bias`, `A_log`
+tiled from pretrained `a_proj`/`dt_bias`, exact step-0 match `KL = 0.00027`) alongside per-head Hyperball $B_h = I$ over
+the same `8.19M` unique DCLM tokens (`500` steps × `B = 32`;
+[docs/findings.md §3](docs/findings.md#3-bkda-retrofit-on-pretrained-gated-deltanet-olmicro-810m-base),
+[summary](data/summary/bkda_olmicro-810m-base.json), [cards](data/summary/cards_olmicro-810m-base_bkda_b_alpha_s500.md)):
+
+| arm | trainable | val DCLM (`Δ`) | val Code OOD (`Δ`) | KL vs. base | `cos(B, I)` | `hl` `p90/p10` | `dynVar` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `bgdn_b_only_s500` | `3.15M` | `2.88591` (`-0.00534`) | **`1.55908` (`-0.00053`)** | `0.00797` | `0.9975` | `1.00×` | `0.0%` |
+| `bgdn_b_a_s500` *(scalar decay)* | `3.34M` | `2.88559` (`-0.00566`) | `1.55945` (`-0.00015`) | `0.00825` | `0.9975` | `1.00×` | `0.0%` |
+| `bkda_b_static_s500` *(static `dt_bias`)* | `3.17M` | `2.88563` (`-0.00561`) | `1.55931` (`-0.00029`) | `0.00827` | `0.9975` | `1.14×` | `58.5%` |
+| `kda_alpha_only_s500` *(vector $\alpha$ only)* | `25.19M` | `2.88733` (`-0.00392`) | `1.55945` (`-0.00016`) | **`0.00398`** | `1.0000` | `1.24×` | `77.7%` |
+| **`bkda_b_alpha_s500`** *($B_h$ + vector $\alpha$)* | **`28.34M`** | **`2.88519` (`-0.00606`)** | `1.55996` (`+0.00035`) | `0.01004` | `0.9976` | `1.21×` | `79.0%` |
+
+- **`bkda_b_alpha_s500` beats every bGDN and full-QK arm on DCLM** (`-0.00606` vs. `bgdn_b_only` `-0.00534`, `gdn_qk`
+  `-0.00545`, scalar `bgdn_b_a` `-0.00566`, and static `bkda_b_static` `-0.00561`), while `kda_alpha_only_s500` alone
+  reaches `-0.00392` DCLM and `-0.00016` OOD Code at half the KL (`0.00398`).
+- **2D surgical ablations confirm genuine dynamic per-channel memory differentiation:** zero-mean per-channel $\Delta g$
+  carries **94%** of `kda_alpha_only`'s gain (**77%** from dynamic `f_proj(x)`, only **8%** scalar retuning) and **75%**
+  of `bkda_b_alpha`'s lift over `B_h` at half the OOD Code drift. Inside `L6 h3` (head med `515.5` tok), paragraph
+  closers shorten to `0.40–0.56×` half-life while paragraph openers extend to `1.46–1.47×`.
+
 ---
 
 ## Methods

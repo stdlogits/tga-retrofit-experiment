@@ -473,7 +473,7 @@ def main() -> None:
 
     data = torch.load(args.data, weights_only=True)
     val_dclm, val_code = data["val_dclm"], data["val_code"]
-    tok = AutoTokenizer.from_pretrained(args.model)
+    tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=dtype, trust_remote_code=True

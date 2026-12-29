@@ -1,7 +1,7 @@
 # Findings
 
-Current-only technical findings for `stdlogits/tga-retrofit-experiment`, covering our two bilinear retrofitting results
-on pretrained hybrid transformers:
+Current-only technical findings for `stdlogits/tga-retrofit-experiment`, covering our bilinear retrofitting results on
+pretrained hybrid transformers:
 
 1. **Canonical bTGA retrofit (`DB`) with frozen-gate gated-output relative MSE** — retrofitting pretrained softmax
    attention layers on `allenai/olmicro-810m-base` (native NoPE, `G = 2`, `d = 128`) and `Qwen/Qwen3.5-2B` (partial
@@ -10,6 +10,10 @@ on pretrained hybrid transformers:
 2. **bGDN retrofit (`C`) via LM uptraining** — inserting identity-initialized per-head Hyperball routing matrices $B_h$
    into the 12 ordinary Gated DeltaNet layers of `allenai/olmicro-810m-base`, measuring both basin lock-in and
    parameter-efficient off-diagonal cross-channel adaptation.
+3. **bKDA retrofit via LM uptraining** — upgrading pretrained GDN's scalar per-head decay to uniform-initialized
+   per-key-channel vector decay (`f_proj`, `dt_bias`, `A_log`) alongside per-head Hyperball $B_h = I$ on
+   `allenai/olmicro-810m-base`, isolating per-channel timescale differentiation via matched controls and 2D zero-retrain
+   surgical ablations.
 
 ---
 
@@ -41,6 +45,18 @@ on pretrained hybrid transformers:
   (`-0.00537` vs. `-0.00545`) and beats it on OOD Code (`-0.00052` vs. `-0.00035`) with lower drift (`KL = 0.00804`).
   Surgical zero-retrain ablations prove diagonal rescaling is inert (`-0.00007` DCLM), pure off-diagonal routing
   carries **98% of DCLM and 100% of Code gain**, and repulsive negative entries carry **42%** of the DCLM gain.
+- **Uniform-initialized bKDA (`B_h` + vector $\alpha$) beats every bGDN and full-QK arm on DCLM via genuine dynamic
+  per-channel timescale differentiation.** Tiling GDN's scalar decay (`a_proj`, `dt_bias`) uniformly across all 128 key
+  channels preserves exact step-0 logits (`KL = 0.00027`) while breaking channel symmetry immediately at step 0. Over
+  identical `8.19M` unique DCLM tokens (`500` steps × `B = 32`), **`bkda_b_alpha_s500`** (`28.3M` params) reaches
+  **`-0.00606` DCLM** (`+0.00035` Code, `KL = 0.01004`), outperforming `bgdn_b_only_s500` (`-0.00534`), `50.5M`-param
+  `gdn_qk_s500` (`-0.00545`), `53.7M`-param `bgdn_qk_s500` (`-0.00534`, Code `+0.00107`), scalar decay control
+  `bgdn_b_a_s500` (`-0.00566`), and static per-channel `dt_bias` `bkda_b_static_s500` (`-0.00561`). Pure vector-$\alpha$
+  KDA (`kda_alpha_only_s500`, $B_h = I$ frozen) reaches **`-0.00392` DCLM and `-0.00016` OOD Code at `KL = 0.00398`**,
+  with **94%** of its gain coming from zero-mean per-channel differentiation (only **8%** scalar retuning; **77%**
+  dynamic `f_proj(x)` vs. **23%** static `dt_bias`). Inside long-memory heads, channels split into fast-forgetting
+  paragraph/clause boundaries (`0.40–0.59×` head median half-life) vs. slow-forgetting paragraph openers, measurement
+  units, and topic nouns (`1.46–1.97×`).
 
 ---
 
@@ -359,6 +375,103 @@ structural channels.
 
 ---
 
+## 3. bKDA retrofit on pretrained Gated DeltaNet (`Olmicro-810M-base`)
+
+### 3.1 Architecture, uniform-alpha step-0 equivalence, and controls
+
+We extended the §2 bGDN retrofit to **Bilinear Kimi Delta Attention (bKDA)** (`analysis/bkda_retrofit/`, built on
+`sprout-lm 1.1`'s `kda_decay` and `kda_recurrence`): keeping all Q/K/V projections, convolutions, $\beta$, output gate,
+`o_proj`, MLP, softmax attention, and embedding weights strictly frozen, we upgrade scalar per-head decay
+$g_{\text{GDN}}(t, h) = -\exp(A_{\log, h})\,\operatorname{softplus}(W_{a, h} x_t + b_{dt, h})$ to per-key-channel
+vector decay $g_{\text{KDA}}(t, h, d) = -\exp(A_{\log, h})\,\operatorname{softplus}(W_{f, h, d} x_t + b_{dt, h, d})$
+alongside per-head Hyperball routing $B_h \in \mathbb{R}^{128 \times 128}$ ($\|B_h\|_F = \sqrt{128}$):
+
+- **Exact uniform step-0 init:** `f_proj.weight` (`[2048, 1024]`, `25.17M` params across 12 layers) uniformly tiles
+  each head's `orig.a_proj.weight` across all 128 key channels; `dt_bias` (`[2048]`, `24.6K` params) tiles
+  `orig.dt_bias`; `A_log` (`[16]`) is copied; and `B_h = I` (`3.15M` params). At step 0, `BilinearKDAWrapper` matches
+  unmodified `Olmicro-810M-base` to `KL = 0.000271` (`0.000267` vs. wrapped scalar GDN under CUDA FLA). Because
+  pretrained key channels are already distinct, gradients break within-head symmetry immediately at step 0.
+- **Optimizer & LR screen:** Hyperball `NorMuonH` on 3D `B_h` (`b_lr = 1e-3`), free-norm `NorMuon` (`hyperball=False`,
+  matching `sprout`'s `FREE_CONTROL_GROUP`) on `f_proj` / `a_proj`, and FP32 `NAdam` on `dt_bias` / `A_log`. A 7-point
+  `40`-step × `B = 16` screen on `kda_alpha_only` mapped a clean U-curve peaking around `f_lr = 5e-3..1e-2` (because
+  `orig.a_proj` rows have norm `2.3–4.6`, `f_lr ≤ 3e-3` barely moves `f_proj`, while `f_lr ≥ 3e-2` degrades OOD Code).
+
+### 3.2 Matched `500`-step uptraining (`B = 32`, `8.19M` unique DCLM tokens)
+
+All five arms ran on the exact same `seed = 0` `8.19M`-token DCLM stream (`b_lr = 1e-3`, `f_lr = 5e-3`, `bias_lr = 3e-3`,
+`scalar_a_lr = 3e-3`; complete trajectories and audits in
+[data/summary/bkda_olmicro-810m-base.json](../data/summary/bkda_olmicro-810m-base.json)):
+
+| arm | trainable | val DCLM (`Δ`) | val Code OOD (`Δ`) | KL vs. base | `cos(B, I)` | `fDiff` / `fSprd` | `dtStd` | `hl` `[p10, p50, p90]` (`p90/p10`) | `dynVar` |
+|---|---:|---:|---:|---:|---:|---|---:|---|---:|
+| `base` | `0` | `2.89125` | `1.55961` | `0.00000` | `1.0000` | `0` / `0` | `0` | `[15.5, 15.5, 15.5]` (`1.00×`) | `0.0%` |
+| `bgdn_b_only_s500` | `3.15M` | `2.88591` (`-0.00534`) | **`1.55908` (`-0.00053`)** | `0.00797` | `0.9975` | `0` / `0` | `0` | `[15.7, 15.7, 15.7]` (`1.00×`) | `0.0%` |
+| `bgdn_b_a_s500` *(scalar decay)* | `3.34M` | `2.88559` (`-0.00566`) | `1.55945` (`-0.00015`) | `0.00825` | `0.9975` | `.0133` / `0` | `0` | `[17.9, 17.9, 17.9]` (`1.00×`) | `0.0%` |
+| `bkda_b_static_s500` *(static `dt_bias`)* | `3.17M` | `2.88563` (`-0.00561`) | `1.55931` (`-0.00029`) | `0.00827` | `0.9975` | `0` / `0` | `.0665` | `[15.3, 16.5, 18.0]` (`1.14×`) | `58.5%` |
+| `kda_alpha_only_s500` *(vector $\alpha$ only)* | `25.19M` | `2.88733` (`-0.00392`) | `1.55945` (`-0.00016`) | **`0.00398`** | `1.0000` | `.0949` / `.0938` | `.0739` | `[12.8, 15.0, 17.8]` (`1.24×`) | `77.7%` |
+| **`bkda_b_alpha_s500`** *($B_h$ + vector $\alpha$)* | **`28.34M`** | **`2.88519` (`-0.00606`)** | `1.55996` (`+0.00035`) | `0.01004` | `0.9976` | `.0923` / `.0913` | `.0625` | `[14.2, 16.2, 18.7]` (`1.21×`) | `79.0%` |
+
+### 3.3 2D zero-retrain surgical ablations (`B_h` × scalar/vector decay)
+
+Evaluated on the same wrapped harness (`base`: `2.89122` DCLM / `1.55962` Code, `KL = 0.00000`):
+
+| arm / surgical intervention | DCLM CE (`Δ` vs. base) | Code CE (`Δ` vs. base) | Interpretation |
+|---|---:|---:|---|
+| `kda_alpha_only_s500` — **`full`** | **`2.88734` (`-0.00388`)** | **`1.55950` (`-0.00012`)** | Standalone vector $\alpha$ improves both DCLM and OOD Code |
+| └ `decay_head_mean` (head-mean scalar only) | `2.89091` (`-0.00031`) | `1.55952` (`-0.00010`) | Scalar retuning accounts for only **8%** of KDA's gain |
+| └ **`decay_channel_delta_only`** (zero-mean $\Delta g$) | **`2.88759` (`-0.00363`)** | **`1.55950` (`-0.00012`)** | **94%** of KDA's gain is pure per-channel differentiation |
+| └ `decay_static_bias_only` (frozen `a_proj`) | `2.89031` (`-0.00091`) | `1.55923` (`-0.00039`) | Static `dt_bias` gets **23%**; **77%** is dynamic `f_proj(x)` |
+| `bkda_b_alpha_s500` — **`full`** | **`2.88516` (`-0.00606`)** | `1.56010` (`+0.00048`) | Joint `B_h` + vector $\alpha$ beats every bGDN and QK arm |
+| └ `decay_base_scalar` (`B_h` only) | `2.88630` (`-0.00492`) | `1.55963` (`+0.00001`) | Vector $\alpha$ adds **`-0.00114`** on top of joint `B_h` |
+| └ `decay_head_mean` (`B_h` + head-mean scalar) | `2.88612` (`-0.00510`) | `1.55991` (`+0.00029`) | Scalar shift is only **16%** of $\alpha$'s lift while adding `+0.00028` Code |
+| └ **`decay_channel_delta_only`** (`B_h` + zero-mean $\Delta g$) | **`2.88544` (`-0.00578`)** | `1.55976` (`+0.00014`) | Zero-mean $\Delta g$ keeps **75%** of $\alpha$'s lift at half the Code drift |
+| └ `decay_static_bias_only` (`B_h` + static `dt_bias`) | `2.88583` (`-0.00539`) | `1.55972` (`+0.00010`) | Static bias gets **41%** of $\alpha$'s lift; **59%** is dynamic `f_proj(x)` |
+| └ `B_eye` (vector $\alpha$ only, $B_h \to I$) | `2.88883` (`-0.00239`) | `1.56014` (`+0.00052`) | Partial co-adaptation/overlap (`-0.00492 - 0.00239` vs. `-0.00606`) |
+| └ `B_offdiag_only` / `B_pos_only` | **`2.88512`** / `2.88640` | `1.55992` / `1.56030` | `diag(B_h)` stays inert; off-diag carries 100%, negative carries 34% |
+
+Key takeaways:
+
+1. **Vector $\alpha$ is genuine dynamic per-channel memory differentiation, not scalar decay retuning:** Across both
+   `kda_alpha_only` and `bkda_b_alpha`, ~`99%` of `f_proj`'s norm movement is within-head channel spread
+   (`fSprd / fDiff = 98.8–98.9%`), `78–79%` of within-head log-decay variance is dynamic input-dependent modulation
+   (rising from `51%` in L0 to **`90–92%` in L6/L10/L12**), and surgical ablations prove zero-mean per-channel $\Delta g$
+   carries **94%** (`kda_alpha_only`) and **75%** (`bkda_b_alpha`) of the vector-$\alpha$ lift while avoiding the scalar
+   head-mean's OOD Code drift.
+2. **Dynamic `f_proj(x)` beats static per-channel bias and scalar retuning, while `+24.8K` static `dt_bias` is a free
+   micro-upgrade:** `bkda_b_alpha_s500` delivers `2.25×` the DCLM lift over `B_h` of `bgdn_b_a_s500` and `2.67×` that of
+   `bkda_b_static_s500`. Meanwhile, adding just `24.8K` static per-channel `dt_bias`/`A_log` params
+   (`bkda_b_static_s500`) beats `197K`-param scalar `bgdn_b_a_s500` on both DCLM (`-0.00566` vs. `-0.00556` in audit)
+   and OOD Code (`-0.00029` vs. `-0.00013`).
+3. **Sub-additive co-adaptation with `B_h`, and no basin break:** Joint `B_h` (`-0.00492`) and joint vector $\alpha$
+   (`-0.00239`) overlap by `~0.00125` yet combine to `-0.00606` (beating `50.5M`-param `gdn_qk_s500` `-0.00545` and
+   `53.7M`-param `bgdn_qk_s500` `-0.00534`), while `B_h` stays locked at `cos(B, I) = 0.9976`.
+
+### 3.4 By-eye channel timescale & routing cards
+
+Inspecting relative half-life shifts in
+[cards_olmicro-810m-base_bkda_b_alpha_s500.md](../data/summary/cards_olmicro-810m-base_bkda_b_alpha_s500.md) reveals
+interpretable timescale specialization inside individual long-memory heads (with `L12` fanning out to `1.39×` p90/p10
+and `L13 h4` spanning `4.6×` from `12.5` to `57.4` tok):
+
+- **Opposing paragraph-boundary timescales inside the same head (`L6 h3`, head med `515.5` tok):** paragraph/blank-line
+  closers forget `2.5×` faster (`k92`, `204.3` tok, `0.40×`, `dyn_std = 0.025`; `k110`, `286.7` tok, `0.56×`), while
+  paragraph-opening subjects/determiners hold `1.5×` longer (`k103`, `751.3` tok, `1.46×`; `k36`, `756.7` tok, `1.47×`).
+- **Persistent content/quantities vs. ephemeral local syntax:** `L2 h5 k60` (measurement units after numbers:
+  `percent`, `days`, `years`, `pages`) stretches to `2766` tok (`1.47×`), and `L11 h1 k78` (domain/topic nouns:
+  `climate`, `energy`, `Clomid`, `Infect`) stretches to `391.7` tok (`1.70×`), while `L11 h15 k97` (`kurt = 8.2`,
+  post-`because`/`since` pronouns) drops to `98.9` tok (`0.59×`).
+- **Consistent `B_h` edges:** The same high-work off-diagonal `B_h` edges from §2.5 emerge alongside vector $\alpha$
+  (`L0 h1 q102 → k16`/`k23`, `L13 h1 q50 → k127`, `L13 h9 q120 → k86`), plus cross-timescale routing in `L6 h3`
+  (`q123`/`q97` at `338–409` tok → `k108` at `685.8` tok).
+
+### 3.5 Limits (bKDA)
+
+- One model (`allenai/olmicro-810m-base`), one seed per arm, and `8.19M` unique DCLM tokens.
+- Zero-mean-constrained `Δf_proj` (projecting out the per-head mean shift that causes OOD Code drift) and `NAdam` on
+  `f_proj` remain untested follow-ups.
+
+---
+
 ## Tracked summary artifacts
 
 - **Canonical bTGA (gated-output relative MSE):**
@@ -375,5 +488,8 @@ structural channels.
 - **bGDN retrofit (`Olmicro-810M-base`):**
   - `data/summary/bgdn_olmicro-810m-base.json`
   - `data/summary/cards_olmicro-810m-base_bgdn_b_only_s500.md`
+- **bKDA retrofit (`Olmicro-810M-base`):**
+  - `data/summary/bkda_olmicro-810m-base.json`
+  - `data/summary/cards_olmicro-810m-base_bkda_b_alpha_s500.md`
 - **Additional baselines:**
   - `data/summary/h2h_goodfire_{olmicro-810m-base,qwen3.5-2b}.{md,json}`
