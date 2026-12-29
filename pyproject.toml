@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "tga-retrofit-experiment"
 version = "0.1.0"
-description = "Retrofitting bilinear QK routing into pretrained transformers: canonical bTGA (condition DB, gated-output MSE) and bGDN (condition C, LM uptraining)."
+description = "Retrofitting bilinear QK routing into pretrained transformers: canonical bTGA (condition DB, gated-output MSE), bGDN (condition C), and bKDA (vector-alpha LM uptraining)."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

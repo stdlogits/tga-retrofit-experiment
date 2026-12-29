@@ -9,6 +9,10 @@ Retrofitting bilinear QK routing into pretrained hybrid transformers across both
 2. **bGDN retrofit (condition `C`, LM uptraining)** — inserting identity-initialized per-head Hyperball routing
    matrices $B_h$ into pretrained ordinary Gated DeltaNet (GDN) layers (`allenai/olmicro-810m-base`) with exact step-0
    equivalence (`KL = 0.00030`) and uptraining end-to-end on next-token cross-entropy.
+3. **bKDA retrofit (`analysis/bkda_retrofit/`, LM uptraining)** — upgrading pretrained GDN's scalar per-head decay to
+   per-key-channel vector decay (`f_proj`, `dt_bias`, `A_log` uniformly tiled from GDN's scalar decay at step 0,
+   `KL = 0.00027` vs. unmodified Olmicro) alongside per-head Hyperball $B_h = I$, with 2D surgical ablations separating
+   $B_h$, scalar decay retuning, static channel bias, and dynamic per-channel differentiation.
 
 Built on [`stdlogits/core`](https://github.com/stdlogits/core) (`sprout-lm`, `rslens`, `relp-lm`) and
 [`neuron-lens`](https://github.com/stdlogits/neuron-lens). Full experimental details, ablations, blind legibility
@@ -140,7 +144,7 @@ Trained end-to-end on chunked next-token CE loss (`sprout.optim.NorMuonH` + `NAd
 ## Quickstart
 
 Requires Python 3.12+, PyTorch (CUDA + Triton recommended; MPS/CPU supported), `stdlogits/core` packages
-(`sprout-lm>=1.0.6`, `rslens>=1.1.2`, `relp-lm>=1.0.3`), and a sibling checkout of
+(`sprout-lm>=1.1.0`, `rslens>=1.1.2`, `relp-lm>=1.0.3`), and a sibling checkout of
 [`neuron-lens`](https://github.com/stdlogits/neuron-lens) with its activation corpora (`act-dclm.jsonl`,
 `act-code.jsonl`):
 
@@ -199,6 +203,21 @@ python -m analysis.bgdn_retrofit.audit \
   --cards-run bgdn_b_only_s500
 ```
 
+### 3. bKDA retrofit (`Olmicro-810M-base`)
+
+Reusing the tokenized DCLM / OOD Code split from `analysis.bgdn_retrofit.prepare_data`, run the matched bKDA vs. bGDN
+uptraining suite (add `--grad-ckpt` on 24 GB GPUs at `B = 32, micro_batch = 8`) and the 2D surgical ablation +
+timescale-card audit:
+
+```bash
+python -m analysis.bkda_retrofit.run_suite --steps 500 --batch-size 32 --micro-batch 8 --grad-ckpt
+python -m analysis.bkda_retrofit.audit \
+  --ckpts base bkda_b_alpha_s500=runs/olmicro-810m-base/bkda/bkda_b_alpha_s500/checkpoint.pt \
+  --out-json runs/olmicro-810m-base/bkda/audit.json \
+  --cards-out runs/olmicro-810m-base/bkda/cards_bkda_b_alpha_s500.md \
+  --cards-run bkda_b_alpha_s500
+```
+
 ---
 
 ## Runtime & CUDA performance
@@ -236,6 +255,9 @@ python -m analysis.bgdn_retrofit.audit \
 - `analysis/` — companion experiment and audit suites:
   - `bgdn_retrofit/`: bGDN (`BilinearGDNWrapper`) data prep, LR screen, matched LM uptraining suite, and surgical
     `B_h` decomposition + edge-card audit (`prepare_data.py`, `screen.py`, `run_suite.py`, `train.py`, `audit.py`).
+  - `bkda_retrofit/`: bKDA (`BilinearKDAWrapper`) uniform-init vector-$\alpha$ + `B_h` retrofit, LR screen, matched LM
+    uptraining suite, and 2D surgical ablation + relative-timescale channel/edge cards (`bkda.py`, `screen.py`,
+    `run_suite.py`, `train.py`, `audit.py`).
   - `btga/analyze.py`: bTGA gate/escape audit, `B_h` geometry diagnostics, and routing edge cards.
   - `btga_rope/`: block-split rotary/free QK-ICA (`fit_split_ica.py`), RoPE-preserving bTGA (`rope_btga.py`,
     `train_eval.py`), and 4-way blind legibility evaluation (`blind_rope.py`).
@@ -246,7 +268,8 @@ python -m analysis.bgdn_retrofit.audit \
 - `data/summary/` — tracked compact summaries, audits, and edge cards (caches, ICA tensors, and checkpoints are
   untracked).
 - `tests/` — CPU unit tests for Q+K ICA absorption, Q/K pinning, `freeze()` roundtrip, gated-output MSE convergence,
-  `sprout.optim` contracts, and `TeacherAttention` accuracy (`pytest`).
+  uniform-alpha bKDA retrofit equivalence and surgical ablations (`test_bkda.py`), `sprout.optim` contracts, and
+  `TeacherAttention` accuracy (`pytest`).
 
 ## Credits
 

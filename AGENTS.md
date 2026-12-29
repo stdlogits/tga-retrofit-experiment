@@ -17,6 +17,11 @@ pretrained transformers and hybrid models:
    exact step-0 match `KL = 0.00030`) and uptrains end-to-end on next-token CE loss (`gdn_qk`, `bgdn_b_only`,
    `bgdn_qk`), with surgical zero-retrain `B_h` decomposition (`diag_only`, `offdiag_only`, `pos_only`) and
    off-diagonal edge-card audits.
+3. **bKDA retrofit (`analysis/bkda_retrofit/`):** extends the bGDN retrofit by upgrading scalar GDN decay to per-channel
+   vector decay (`f_proj` + `dt_bias` + `A_log`, uniformly tiled from pretrained `a_proj`/`dt_bias` for exact step-0
+   equivalence) alongside per-head Hyperball `B_h = I`, with matched arms (`bgdn_b_only`, `bgdn_b_a`, `kda_alpha_only`,
+   `bkda_b_alpha`, `bkda_b_static`), 2D zero-retrain surgical ablations (`B_h` × scalar/vector decay), and relative
+   timescale channel/edge cards.
 
 Also includes the partial-RoPE extension (`analysis/btga_rope/`: block-split `qk_ica_split` and RoPE-preserving
 `btga_rope_split` / `btga_rope_full`), blind legibility harnesses (`analysis/blind_btga_vs_ica/`,
@@ -49,10 +54,11 @@ head-to-head scripts (`analysis/goodfire_h2h/`).
 
 ## Shared dependencies & layout
 
-- Core shared primitives come from `stdlogits/core` (`sprout-lm>=1.0.6`, `rslens>=1.1.2`, `relp-lm>=1.0.3`) and
+- Core shared primitives come from `stdlogits/core` (`sprout-lm>=1.1.0`, `rslens>=1.1.2`, `relp-lm>=1.0.3`) and
   `neuron-lens`:
   - `sprout`: `sprout.optim` (`NorMuonH`, `NAdam`, `WSDSchedule`, `apply_schedule`), `sprout.gdn_ops`
-    (`causal_depthwise_conv`, `gdn_decay`, `gdn_recurrence`, `l2norm`), and `sprout.diagnostics`
+    (`causal_depthwise_conv`, `fused_qkv_conv_silu_l2norm`, `gdn_decay`, `gdn_recurrence`, `l2norm`), `sprout.kda_ops`
+    (`kda_decay`, `kda_recurrence`, `should_use_fla_kda`), and `sprout.diagnostics`
     (`bilinear_matrix_stats`, `excess_kurtosis`, `participation_ratio`, `pos_energy_frac`, `random_orthogonal`).
   - `rslens`: `rslens.ica` (batched FastICA, exact-inverse PCA whitening, moments) and `rslens.kl` (chunked FP32
     `kl_vec`, `precompute_lse`).
@@ -67,6 +73,9 @@ head-to-head scripts (`analysis/goodfire_h2h/`).
   - `analysis/bgdn_retrofit/`: `BilinearGDNWrapper` (`bgdn.py`), tokenization (`prepare_data.py`), LR screen
     (`screen.py`), matched LM uptraining (`run_suite.py`, `train.py`), and `B_h` decomposition + edge cards
     (`audit.py`). Invoke via `python -m analysis.bgdn_retrofit.<module>`.
+  - `analysis/bkda_retrofit/`: `BilinearKDAWrapper` (`bkda.py`), vector-alpha LR screen (`screen.py`), matched LM
+    uptraining (`run_suite.py`, `train.py`), and 2D `B_h` × scalar/vector-decay surgical ablations + timescale cards
+    (`audit.py`). Invoke via `python -m analysis.bkda_retrofit.<module>`.
   - `analysis/`: `btga/analyze.py`, `btga_rope/`, `blind_btga_vs_ica/`, `gated_distill/`, `goodfire_h2h/`.
 - Checkpoints live at `runs/<model>/<run>/checkpoint.pt`. Compact summaries live in `data/summary/`; caches
   (`data/cache/`), ICA artifacts (`data/ica/`), and run checkpoints (`runs/`) are untracked.
@@ -83,6 +92,10 @@ head-to-head scripts (`analysis/goodfire_h2h/`).
     fallback, `sprout.optim` compiled FP32-master `NorMuonH` + `NAdam`, and `rslens.kl` chunked end-to-end evaluation.
   - `analysis/bgdn_retrofit/`: uses `sprout.gdn_ops.gdn_recurrence` (Flash Linear Attention when available) and
     vocab-chunked CE loss with `sprout.optim` `NorMuonH` + `NAdam`.
+  - `analysis/bkda_retrofit/`: uses `sprout.kda_ops.kda_recurrence` and `fused_qkv_conv_silu_l2norm` (with CUDA FLA
+    fused gate/beta kernels when available, chunk-parallel WY fallback on MPS/CPU), true per-chunk CE backward,
+    optional `--grad-ckpt`, and FP32-master `NorMuonH` (Hyperball on 3D `B_h`, free-norm on `f_proj`) + `NAdam`.
 - `pytest` covers Q+K ICA absorption and exact invertibility, gated-output MSE convergence, Q/K pinning invariance,
-  freeze roundtrip equivalence, `sprout.optim` Hyperball/`NAdam`/WSD+`rsqrt` contracts, and `TeacherAttention` adapter
+  freeze roundtrip equivalence, uniform-alpha bKDA step-0 equivalence (including GVA, split convs, surgical overrides,
+  and multi-arm state restore), `sprout.optim` Hyperball/`NAdam`/WSD+`rsqrt` contracts, and `TeacherAttention` adapter
   accuracy in seconds on CPU.
