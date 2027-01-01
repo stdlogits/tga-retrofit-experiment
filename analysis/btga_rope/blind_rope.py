@@ -232,9 +232,8 @@ def generate_rope_blind_dataset(
 
             sc_path = hf_hub_download(registry.homes(model_id)[0], f"{registry.stem(model_id)}/scale.pt")
             sig = torch.load(sc_path, weights_only=True, map_location="cpu")["in"][l].float()
-            S_mat, L_mat, L_inv = metric.from_cov(torch.diag(sig.pow(2)), metric.norm_weight(model_id, "in", l))
-            s2 = S_mat.to(device)
-            s2._metric_pack = (L_mat.to(device), L_inv.to(device))
+            S_mat, _, _ = metric.from_cov(torch.diag(sig.pow(2)), metric.norm_weight(model_id, "in", l))
+            s2 = metric.to(S_mat, device)
         J_in = J_in_all[l].to(device)
         K_in = K_in_all[l].to(device)
         G_mat = metric.read_metric(model_id, J_in, s2, HR_in_all[l].to(device))
